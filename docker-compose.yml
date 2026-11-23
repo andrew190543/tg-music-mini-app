@@ -1,0 +1,35 @@
+services:
+  tg-music:
+    image: ghcr.io/andrew190543/tg-music-mini-app:latest
+    container_name: tg-music
+    restart: unless-stopped
+    ports:
+      - "8080:8080"
+    env_file:
+      - .env
+    environment:
+      HOST: 0.0.0.0
+      PORT: 8080
+      DB_PATH: /app/data/music.db
+    volumes:
+      - tg-music-data:/app/data
+    labels:
+      com.centurylinklabs.watchtower.enable: "true"
+
+  watchtower:
+    image: containrrr/watchtower:latest
+    container_name: watchtower
+    restart: unless-stopped
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
+      # For a private GHCR package, mount a dedicated Docker config:
+      # - ./watchtower-docker/config.json:/config.json:ro
+    environment:
+      WATCHTOWER_CLEANUP: "true"
+      WATCHTOWER_POLL_INTERVAL: "60"
+      WATCHTOWER_LABEL_ENABLE: "true"
+      WATCHTOWER_INCLUDE_RESTARTING: "true"
+      # DOCKER_CONFIG: /config.json
+
+volumes:
+  tg-music-data:

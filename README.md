@@ -145,3 +145,69 @@ ngrok http 8080
 pytest -q
 python -m compileall backend bot tests main.py config.py
 ```
+
+## Docker
+
+Внутри контейнера запускается `python main.py`: один процесс поднимает FastAPI
+(`0.0.0.0:8080`, раздаёт Mini App на `/app/`) и polling Telegram-бота. Отдельного
+`bot.py` в этом проекте нет.
+
+Локальная сборка:
+
+```bash
+cp .env.example .env   # Windows: copy .env.example .env
+# заполните BOT_TOKEN и WEBAPP_URL
+docker build -t tg-music .
+docker run --rm -p 8080:8080 --env-file .env -v tg-music-data:/app/data tg-music
+```
+
+`/health` доступен сразу, `/api/health` проверяет SQLite. База лежит в
+`DB_PATH=/app/data/music.db`, поэтому каталог `/app/data` смонтирован как volume.
+Аудио-кэш живёт в `/tmp/tg-music-audio-cache` и сбрасывается при рестарте
+контейнера — это нормально.
+
+## Полная автоматизация: GitHub Actions + Watchtower
+
+`.github/workflows/docker.yml` при каждом push в `main` (и вручную через
+`workflow_dispatch`) собирает образ и пушит две метки:
+
+- `ghcr.io/andrew190543/tg-music-mini-app:latest`
+- `ghcr.io/andrew190543/tg-music-mini-app:<sha>`
+
+`GITHUB_TOKEN` выдаётся Actions автоматически — дополнительный secret для pushes
+не нужен. Если пакет приватный, откройте доступ публично в настройках пакета
+(`Settings → Packages`) или создайте PAT с правом `read:packages`.
+
+На сервере:
+
+```powershell
+# если пакет приватный, сначала логин (PAT с read:packages):
+echo $env:GHCR_PAT | docker login ghcr.io -u andrew190543 --password-stdin
+
+copy .env.example .env   # заполните BOT_TOKEN и WEBAPP_URL
+docker compose up -d
+```
+
+`docker-compose.yml` поднимает само приложение и Watchtower. Watchtower раз в
+60 секунд проверяет `ghcr.io/andrew190543/tg-music-mini-app:latest` и
+перезапускает только контейнер с меткой
+`com.centurylinklabs.watchtower.enable=true`. При обновлении используется тот же
+именованный volume `tg-music-data`, поэтому избранное и плейлисты сохраняются.
+
+Для приватного GHCR-пакета Watchtower тоже нужен доступ к registry. Создайте
+отдельный конфиг (он уже в `.gitignore` / `.dockerignore`):
+
+```powershell
+$pair = "andrew190543:$env:GHCR_PAT"
+$auth = [Convert]::ToBase64String([Text.Encoding]::ASCII.GetBytes($pair))
+New-Item -ItemType Directory -Force watchtower-docker | Out-Null
+'{ "auths": { "ghcr.io": { "auth": "' + $auth + '" } } }' |
+  Set-Content watchtower-docker\config.json -NoNewline
+```
+
+Затем раскомментируйте в `docker-compose.yml` строку монтирования
+`./watchtower-docker/config.json:/config.json:ro` и `DOCKER_CONFIG: /config.json`
+в блоке `watchtower`.
+
+Не забудьте: `WEBAPP_URL` должен быть публичным `https://`-адресом без `/app`
+(бот добавит путь сам). Для локального теста подойдёт туннель из раздела выше.
