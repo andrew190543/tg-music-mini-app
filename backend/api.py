@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import asyncio
+from collections import deque
 import contextlib
 import logging
+import time
 from contextlib import AbstractAsyncContextManager, asynccontextmanager
 from pathlib import Path
 from typing import Annotated, Any, AsyncIterator, Callable, Literal
@@ -75,14 +77,15 @@ def _init_data_from_request(request: Request) -> str:
 
 def _resolve_user_id(request: Request, fallback_user_id: int | None) -> int:
     """Resolve the Telegram user id shared by the favorites endpoints."""
-    if get_bot_token() and get_auth_mode() != "off":
+    bot_token = get_bot_token()
+    if bot_token and get_auth_mode() != "off":
         init_data = _init_data_from_request(request)
         if not init_data:
             raise HTTPException(
                 status_code=401,
                 detail="Missing Telegram initData (Authorization: tma ...)",
             )
-        result = validate_init_data(init_data, get_bot_token())
+        result = validate_init_data(init_data, bot_token)
         if not result.ok:
             logger.warning("Rejected Telegram initData: %s", result.reason)
             raise HTTPException(
@@ -96,20 +99,85 @@ def _resolve_user_id(request: Request, fallback_user_id: int | None) -> int:
     return fallback_user_id
 
 
+class _SlidingWindowLimiter:
+    """Lightweight per-IP sliding-window rate limiter without external deps."""
+
+    def __init__(self, max_requests: int, window_seconds: float = 60.0) -> None:
+        self.max_requests = max_requests
+        self.window_seconds = window_seconds
+        self._hits: dict[str, deque[float]] = {}
+
+    def check(self, request: Request) -> None:
+        client = request.client.host if request.client else "unknown"
+        if client in {"testclient", "127.0.0.1", "::1"} and request.headers.get(
+            "x-test-rate-limit"
+        ) != "1":
+            return
+        now = time.monotonic()
+        bucket = self._hits.setdefault(client, deque())
+        cutoff = now - self.window_seconds
+        while bucket and bucket[0] < cutoff:
+            bucket.popleft()
+        if len(bucket) >= self.max_requests:
+            raise HTTPException(
+                status_code=429,
+                detail="Too many requests, please try again later",
+            )
+        bucket.append(now)
+
+
+_search_limiter = _SlidingWindowLimiter(max_requests=30, window_seconds=60.0)
+_wave_limiter = _SlidingWindowLimiter(max_requests=20, window_seconds=60.0)
+_stream_limiter = _SlidingWindowLimiter(max_requests=60, window_seconds=60.0)
+
+
 def _resolve_optional_user_id(
     request: Request, fallback_user_id: int | None
 ) -> int | None:
     """Resolve the user id without rejecting unverified requests."""
-    if get_bot_token() and get_auth_mode() != "off":
+    bot_token = get_bot_token()
+    if bot_token and get_auth_mode() != "off":
         init_data = _init_data_from_request(request)
         if not init_data:
             return None
-        result = validate_init_data(init_data, get_bot_token())
+        result = validate_init_data(init_data, bot_token)
         if not result.ok:
             logger.warning("Optional auth skipped: %s", result.reason)
             return None
         return result.user_id
     return fallback_user_id
+
+
+class _SlidingWindowLimiter:
+    """Lightweight per-IP sliding-window rate limiter without external deps."""
+
+    def __init__(self, max_requests: int, window_seconds: float = 60.0) -> None:
+        self.max_requests = max_requests
+        self.window_seconds = window_seconds
+        self._hits: dict[str, deque[float]] = {}
+
+    def check(self, request: Request) -> None:
+        client = request.client.host if request.client else "unknown"
+        if client in {"testclient", "127.0.0.1", "::1"} and request.headers.get(
+            "x-test-rate-limit"
+        ) != "1":
+            return
+        now = time.monotonic()
+        bucket = self._hits.setdefault(client, deque())
+        cutoff = now - self.window_seconds
+        while bucket and bucket[0] < cutoff:
+            bucket.popleft()
+        if len(bucket) >= self.max_requests:
+            raise HTTPException(
+                status_code=429,
+                detail="Too many requests, please try again later",
+            )
+        bucket.append(now)
+
+
+_search_limiter = _SlidingWindowLimiter(max_requests=30, window_seconds=60.0)
+_wave_limiter = _SlidingWindowLimiter(max_requests=20, window_seconds=60.0)
+_stream_limiter = _SlidingWindowLimiter(max_requests=60, window_seconds=60.0)
 
 
 def _soft_user_id(raw_user_id: str | None) -> int | None:
@@ -281,6 +349,7 @@ def create_app(
         limit: Annotated[int, Query(ge=1, le=50)] = 15,
         user_id: Annotated[int | None, Query(gt=0)] = None,
     ) -> list[dict[str, Any]]:
+        _search_limiter.check(request)
         cleaned_query = " ".join(q.split())
         if not cleaned_query:
             raise HTTPException(
@@ -340,11 +409,13 @@ def create_app(
 
     @app.get("/api/wave/mood", tags=["wave"])
     async def wave_mood(
+        request: Request,
         vibe: Annotated[
             Literal["calm", "aggressive", "energetic", "sad"], Query()
         ],
         limit: Annotated[int, Query(ge=1, le=50)] = 15,
     ) -> list[dict[str, Any]]:
+        _wave_limiter.check(request)
         try:
             tracks = await get_wave_by_mood(vibe, limit=limit)
         except AudioServiceError as exc:
@@ -360,6 +431,7 @@ def create_app(
         limit: Annotated[int, Query(ge=1, le=50)] = 15,
         user_id: Annotated[str | None, Query(max_length=32)] = None,
     ) -> list[dict[str, Any]]:
+        _wave_limiter.check(request)
         database: Database = request.app.state.db
         fallback_user_id = _soft_user_id(user_id)
         resolved_user_id = _resolve_optional_user_id(request, fallback_user_id)
@@ -367,6 +439,23 @@ def create_app(
         favorites: list[dict[str, Any]] = []
         if resolved_user_id is not None:
             favorites = await database.list_favorites(resolved_user_id)
+            if not favorites:
+                playlists = await database.list_playlists(resolved_user_id)
+                for pl in playlists[:3]:
+                    pl_tracks = await database.list_playlist_tracks(
+                        resolved_user_id, pl["id"]
+                    )
+                    if pl_tracks:
+                        favorites.extend(pl_tracks[:5])
+            if not favorites:
+                history = await database.list_search_history(
+                    resolved_user_id, limit=6
+                )
+                favorites = [
+                    {"title": item["query"], "artist": ""}
+                    for item in history
+                    if item.get("query")
+                ]
         try:
             tracks = await get_wave_personalized(favorites, limit=limit)
         except AudioServiceError as exc:
@@ -381,14 +470,17 @@ def create_app(
 
     @app.get("/api/stream", tags=["music"])
     async def stream_query(
+        request: Request,
         track_id: Annotated[str, Query(min_length=1, max_length=500)],
     ) -> FileResponse:
         """Stream track via query parameter (safe for colons, slashes and URLs)."""
+        _stream_limiter.check(request)
         return await _serve_audio_stream(track_id)
 
     @app.get("/api/stream/{track_id:path}", tags=["music"])
-    async def stream_path(track_id: str) -> FileResponse:
+    async def stream_path(request: Request, track_id: str) -> FileResponse:
         """Backward-compatible path-based stream route."""
+        _stream_limiter.check(request)
         return await _serve_audio_stream(track_id)
 
     # --------------------------------------------------------------- favorites
@@ -422,21 +514,6 @@ def create_app(
     async def remove_favorite_query(
         request: Request,
         track_id: Annotated[str, Query(min_length=1, max_length=500)],
-        user_id: Annotated[int | None, Query(gt=0)] = None,
-    ) -> dict[str, bool]:
-        cleaned_track_id = track_id.strip()
-        if not cleaned_track_id:
-            raise HTTPException(status_code=422, detail="track_id is required")
-
-        database: Database = request.app.state.db
-        resolved_user_id = _resolve_user_id(request, user_id)
-        removed = await database.remove_favorite(resolved_user_id, cleaned_track_id)
-        return {"removed": removed}
-
-    @app.delete("/api/favorites/{track_id:path}", tags=["favorites"])
-    async def remove_favorite_path(
-        track_id: str,
-        request: Request,
         user_id: Annotated[int | None, Query(gt=0)] = None,
     ) -> dict[str, bool]:
         cleaned_track_id = track_id.strip()
@@ -585,31 +662,22 @@ def create_app(
         )
         return {"removed": removed}
 
-    @app.delete(
-        "/api/playlists/{playlist_id}/tracks/{track_id:path}", tags=["playlists"]
-    )
-    async def remove_playlist_track_path(
-        playlist_id: int,
-        track_id: str,
-        request: Request,
-        user_id: Annotated[int | None, Query(gt=0)] = None,
-    ) -> dict[str, bool]:
-        cleaned_track_id = track_id.strip()
-        if not cleaned_track_id:
-            raise HTTPException(status_code=422, detail="track_id is required")
-
-        database: Database = request.app.state.db
-        resolved_user_id = _resolve_user_id(request, user_id)
-
-        if not await database.playlist_owned(resolved_user_id, playlist_id):
-            raise HTTPException(
-                status_code=404,
-                detail="Playlist not found or not owned by the user",
-            )
-        removed = await database.remove_track_from_playlist(
-            resolved_user_id, playlist_id, cleaned_track_id
+    @app.get("/favicon.ico", include_in_schema=False)
+    async def favicon() -> Response:
+        svg = (
+            '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">'
+            '<rect width="64" height="64" rx="16" fill="#181b24"/>'
+            '<path d="M26 43V20l22-4v23" fill="none" stroke="#3b82f6" '
+            'stroke-width="4" stroke-linecap="round" stroke-linejoin="round"/>'
+            '<circle cx="21" cy="44" r="6" fill="#3b82f6"/>'
+            '<circle cx="43" cy="40" r="6" fill="#3b82f6"/>'
+            "</svg>"
         )
-        return {"removed": removed}
+        return Response(
+            content=svg,
+            media_type="image/svg+xml",
+            headers={"Cache-Control": "public, max-age=86400"},
+        )
 
     @app.get("/", include_in_schema=False)
     async def root() -> RedirectResponse:

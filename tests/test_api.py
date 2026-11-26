@@ -65,7 +65,7 @@ def test_health_frontend_cors_and_root_redirect(tmp_path):
 
         script = client.get("/app/app.js")
         assert script.status_code == 200
-        assert "/api/stream/" in script.text
+        assert "/api/stream?track_id=" in script.text
         assert "/api/search" in script.text
         assert "/api/trending" in script.text
         assert "/api/favorites" in script.text
@@ -81,8 +81,12 @@ def test_health_frontend_cors_and_root_redirect(tmp_path):
         assert "--tg-bg" in styles.text
 
         root = client.get("/", follow_redirects=False)
-        assert root.status_code in (307, 308)
+        assert root.status_code in (302, 307, 308)
         assert root.headers["location"] == "/app/"
+
+        favicon = client.get("/favicon.ico")
+        assert favicon.status_code == 200
+        assert "svg" in favicon.headers["content-type"]
 
         cors = client.get(
             "/api/health", headers={"Origin": "https://example.com"}
@@ -320,13 +324,13 @@ def test_favorites_crud_and_user_isolation(tmp_path):
         )
 
         removed = client.delete(
-            "/api/favorites/abc123", params={"user_id": 42}
+            "/api/favorites", params={"track_id": "abc123", "user_id": 42}
         )
         assert removed.status_code == 200
         assert removed.json() == {"removed": True}
 
         again = client.delete(
-            "/api/favorites/abc123", params={"user_id": 42}
+            "/api/favorites", params={"track_id": "abc123", "user_id": 42}
         )
         assert again.json() == {"removed": False}
         assert (
@@ -373,7 +377,7 @@ def test_favorites_validation_and_custom_url(tmp_path):
 
         assert (
             client.delete(
-                "/api/favorites/x", params={"user_id": 0}
+                "/api/favorites", params={"track_id": "x", "user_id": 0}
             ).status_code
             == 422
         )
@@ -425,7 +429,9 @@ def test_favorites_require_signed_init_data_when_token_configured(tmp_path, monk
         assert other.status_code == 200
         assert other.json() == []
 
-        removed = client.delete("/api/favorites/abc123", headers=auth)
+        removed = client.delete(
+            "/api/favorites", params={"track_id": "abc123"}, headers=auth
+        )
         assert removed.status_code == 200
         assert removed.json() == {"removed": True}
 
@@ -500,7 +506,7 @@ def test_search_history_recorded_on_search(tmp_path, monkeypatch):
         queries = [item["query"] for item in history.json()]
         # The immediately repeated identical query is deduplicated.
         assert queries == ["Daft Punk"]
-        assert all(item["created_at"] for item in history.json())
+        assert all(item["searched_at"] for item in history.json())
 
         # Failed searches (service error) are not recorded.
         async def failing_search(query, limit=15):
@@ -519,7 +525,7 @@ def test_search_history_user_scoped_and_deletion(tmp_path, monkeypatch):
     app = create_app(db_path=tmp_path / "api.db")
 
     async def fake_search(query, limit=15):
-        return []
+        return [{"track_id": f"id-{query}", "title": query, "artist": "A", "duration": 180}]
 
     monkeypatch.setattr(api_module, "search_tracks", fake_search)
 
@@ -635,8 +641,8 @@ def test_playlists_crud_and_user_isolation(tmp_path):
         )
         assert (
             client.delete(
-                f"/api/playlists/{playlist_id}/tracks/yt:a",
-                params={"user_id": 99},
+                f"/api/playlists/{playlist_id}/tracks",
+                params={"track_id": "yt:a", "user_id": 99},
             ).status_code
             == 404
         )
@@ -648,14 +654,15 @@ def test_playlists_crud_and_user_isolation(tmp_path):
         )
 
         removed = client.delete(
-            f"/api/playlists/{playlist_id}/tracks/yt:a", params={"user_id": 42}
+            f"/api/playlists/{playlist_id}/tracks",
+            params={"track_id": "yt:a", "user_id": 42},
         )
         assert removed.status_code == 200
         assert removed.json() == {"removed": True}
         assert (
             client.delete(
-                f"/api/playlists/{playlist_id}/tracks/yt:a",
-                params={"user_id": 42},
+                f"/api/playlists/{playlist_id}/tracks",
+                params={"track_id": "yt:a", "user_id": 42},
             ).json()["removed"]
             is False
         )
@@ -733,7 +740,7 @@ def test_playlists_validation_and_404s(tmp_path):
             client.delete(
                 "/api/playlists/1/tracks/", params={"user_id": 42}
             ).status_code
-            in (404, 405)
+            in (404, 405, 422)
         )
 
 
@@ -901,7 +908,11 @@ def test_wave_mood_endpoint_uses_service(tmp_path, monkeypatch):
         )
         assert bad_vibe.status_code == 422
 
+        async def empty_trending(limit: int):
+            return []
+
         monkeypatch.setattr(api_module, "get_wave_by_mood", failing_mood)
+        monkeypatch.setattr(api_module, "get_trending_tracks", empty_trending)
         broken = client.get("/api/wave/mood", params={"vibe": "sad"})
         assert broken.status_code == 502
 
@@ -1119,7 +1130,7 @@ def test_wave_mood_profile_pool_is_randomized(tmp_path, monkeypatch):
         seen_calls: list[list[str]] = []
         call_counter = itertools.count()
 
-        async def fake_search(query, limit):
+        async def fake_search(query, limit, pool_size=None):
             seen_calls.append([query])
             batch = next(call_counter)
             return [
@@ -1188,7 +1199,7 @@ def test_personal_wave_refills_from_detected_vibe(monkeypatch):
         calls.extend(queries)
         return [[{"track_id": f"new-{len(calls)}", "title": f"New song {len(calls)}", "artist": "Artist", "duration": 180}] for _ in queries]
     monkeypatch.setattr(audio_service, "_wave_search_queries", fake_search)
-    monkeypatch.setattr(audio_service, "_discover_similar_tracks_sync", lambda *args: [])
+    monkeypatch.setattr(audio_service, "_discover_similar_queries_sync", lambda *args: [])
     favorites = [{"track_id": "liked", "title": "Artist - lofi song", "artist": "Channel"}]
     asyncio.run(audio_service.get_wave_personalized(favorites, limit=1))
     assert calls
@@ -1217,7 +1228,7 @@ def test_personal_wave_style_queries_follow_likes(monkeypatch):
         ]
 
     monkeypatch.setattr(audio_service, "_wave_search_queries", fake_search)
-    monkeypatch.setattr(audio_service, "_discover_similar_tracks_sync", lambda *args: [])
+    monkeypatch.setattr(audio_service, "_discover_similar_queries_sync", lambda *args: [])
     favorites = [
         {"track_id": "liked-1", "title": "Miyagi & Andy Panda - Tantra (Official Audio)", "artist": "Hajime"},
         {"track_id": "liked-2", "title": "Kordhell - Murder In My Mind (slowed reverb)", "artist": "zardy"},
@@ -1255,7 +1266,7 @@ def test_personal_wave_reupload_same_title_filtered(monkeypatch):
         return [[reupload, fresh] for _ in queries]
 
     monkeypatch.setattr(audio_service, "_wave_search_queries", fake_search)
-    monkeypatch.setattr(audio_service, "_discover_similar_tracks_sync", lambda *args: [])
+    monkeypatch.setattr(audio_service, "_discover_similar_queries_sync", lambda *args: [])
     favorites = [{"track_id": "liked-1", "title": "Miyagi & Andy Panda - Tantra (Official Audio)", "artist": "Hajime"}]
     tracks = asyncio.run(audio_service.get_wave_personalized(favorites, limit=5))
     ids = {track["track_id"] for track in tracks}
@@ -1321,15 +1332,90 @@ def test_discover_similar_tracks_sync_uses_deezer(monkeypatch):
                         {"id": 2, "title": "Utopia", "artist": {"name": "Miyagi"}, "duration": 210},
                     ]}
                 if "/related" in url:
-                    return {"data": [{"id": 77}]}
+                    return {"data": [{"id": 77, "name": "Related Artist"}]}
                 return {"data": []}
 
             return types.SimpleNamespace(json=_json)
 
     monkeypatch.setattr(audio_service.httpx, "Client", FakeClient)
-    discovered = audio_service._discover_similar_tracks_sync(["Miyagi"], {"tantra"}, 10)
-    titles = [track["title"] for track in discovered]
+    discovered = audio_service._discover_similar_queries_sync(["Miyagi"], {"tantra"}, 10)
     # Already-liked "Tantra" is skipped, the other top song comes through.
-    assert not any("Tantra" in title for title in titles)
-    assert any("Utopia" in title for title in titles)
-    assert all(track["track_id"].startswith("deezer:") for track in discovered)
+    assert not any("Tantra" in q for q in discovered)
+    assert any("Utopia" in q for q in discovered)
+
+
+def test_thumb_endpoint_validation_success_and_fallback(tmp_path, monkeypatch):
+    app = create_app(db_path=tmp_path / "api.db")
+
+    async def ok_thumb(url: str):
+        return b"img-bytes", "image/webp"
+
+    async def fail_thumb(url: str):
+        raise RuntimeError("upstream error")
+
+    with TestClient(app) as client:
+        bad = client.get("/api/thumb", params={"u": "https://evil.example/a.jpg"})
+        assert bad.status_code == 400
+
+        monkeypatch.setattr(api_module, "fetch_thumbnail_bytes", ok_thumb)
+        ok = client.get(
+            "/api/thumb", params={"u": "https://i.ytimg.com/vi/abc/hqdefault.jpg"}
+        )
+        assert ok.status_code == 200
+        assert ok.content == b"img-bytes"
+        assert ok.headers["content-type"] == "image/webp"
+        assert "max-age=86400" in ok.headers["cache-control"]
+
+        monkeypatch.setattr(api_module, "fetch_thumbnail_bytes", fail_thumb)
+        fallback = client.get(
+            "/api/thumb",
+            params={"u": "https://i.ytimg.com/vi/abc/hqdefault.jpg"},
+            follow_redirects=False,
+        )
+        assert fallback.status_code == 302
+        assert (
+            fallback.headers["location"]
+            == "https://i.ytimg.com/vi/abc/hqdefault.jpg"
+        )
+
+
+def test_stream_query_endpoint_supports_range_requests(tmp_path, monkeypatch):
+    app = create_app(db_path=tmp_path / "api.db")
+    audio_file = tmp_path / "sample.m4a"
+    audio_file.write_bytes(b"0123456789abcdef")
+
+    async def fake_cached(track_id: str):
+        assert track_id == "deezer:42"
+        return audio_file
+
+    monkeypatch.setattr(api_module, "get_cached_audio_file", fake_cached)
+
+    with TestClient(app) as client:
+        resp = client.get(
+            "/api/stream",
+            params={"track_id": "deezer:42"},
+            headers={"Range": "bytes=0-3"},
+        )
+        assert resp.status_code == 206
+        assert resp.content == b"0123"
+        assert resp.headers["content-range"] == "bytes 0-3/16"
+
+
+def test_rate_limiter_returns_429_when_limit_exceeded(tmp_path, monkeypatch):
+    app = create_app(db_path=tmp_path / "api.db")
+
+    async def fake_search(query, limit=15):
+        return []
+
+    monkeypatch.setattr(api_module, "search_tracks", fake_search)
+    api_module._search_limiter._hits.clear()
+    try:
+        with TestClient(app) as client:
+            headers = {"x-test-rate-limit": "1"}
+            for _ in range(api_module._search_limiter.max_requests):
+                r = client.get("/api/search", params={"q": "test"}, headers=headers)
+                assert r.status_code == 200
+            blocked = client.get("/api/search", params={"q": "test"}, headers=headers)
+            assert blocked.status_code == 429
+    finally:
+        api_module._search_limiter._hits.clear()

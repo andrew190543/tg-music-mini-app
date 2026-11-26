@@ -4,10 +4,17 @@ import config
 from config import DEFAULT_PORT, BASE_DIR, load_settings
 
 
-def test_music_default_port_is_8000():
-    """README, tunnels and diagnose.py all target 8000 — so must config."""
-    assert config.DEFAULT_PORT == 8000
-    assert DEFAULT_PORT == 8000
+@pytest.fixture(autouse=True)
+def _isolate_env_file(tmp_path, monkeypatch):
+    """Prevent a local developer .env file from overriding monkeypatched env vars."""
+    monkeypatch.setattr(config, "ENV_PATH", tmp_path / "missing.env")
+    monkeypatch.setattr(config, "_ENV_FILE_KEYS", frozenset())
+
+
+def test_music_default_port_is_8080():
+    """config.DEFAULT_PORT must match the default runtime port 8080."""
+    assert config.DEFAULT_PORT == 8080
+    assert DEFAULT_PORT == 8080
 
 
 def test_default_port_is_used_when_port_unset(monkeypatch):
@@ -15,7 +22,7 @@ def test_default_port_is_used_when_port_unset(monkeypatch):
 
     settings = load_settings()
 
-    assert settings.port == 8000
+    assert settings.port == 8080
 
 
 def test_settings_are_loaded_from_environment(monkeypatch):

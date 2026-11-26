@@ -7,6 +7,7 @@
     Number(window.Telegram?.WebApp?.initDataUnsafe?.user?.id) ||
     FALLBACK_USER_ID;
   const VOLUME_STORAGE_KEY = "tg-music-volume";
+  const DEFAULT_VOLUME = 0.5;
   const PLAYER_STATE_STORAGE_KEY = "tg-music-player-state";
   const TRENDING_CACHE_STORAGE_KEY = "tg-music-trending-cache-v1";
   const TRENDING_CACHE_MAX_AGE_MS = 30 * 60 * 1000;
@@ -121,6 +122,9 @@
 
   /* ---------- DOM ---------- */
 
+  const brandStatus = document.getElementById("brand-status");
+  const catalogHero = document.getElementById("catalog-hero");
+  const heroPlayBtn = document.getElementById("hero-play-btn");
   const searchInput = document.getElementById("search-input");
   const clearSearch = document.getElementById("clear-search");
   const tabs = document.querySelectorAll("[data-tab]");
@@ -149,6 +153,7 @@
   const playlistTracksList = document.getElementById("playlist-tracks-list");
   const playlistTracksEmpty = document.getElementById("playlist-tracks-empty");
 
+  const waveStage = document.querySelector(".wave-stage");
   const waveList = document.getElementById("wave-list");
   const waveCount = document.getElementById("wave-count");
   const waveEmpty = document.getElementById("wave-empty");
@@ -167,14 +172,25 @@
   const playlistMenuNew = document.getElementById("playlist-menu-new");
   const fullAddPlaylist = document.getElementById("full-add-playlist");
 
+  const playlistCreateModal = document.getElementById("playlist-create-modal");
+  const playlistCreateForm = document.getElementById("playlist-create-form");
+  const playlistCreateInput = document.getElementById("playlist-create-input");
+  const playlistCreateCancel = document.getElementById("playlist-create-cancel");
+  const playlistCreateDismiss = document.getElementById("playlist-create-dismiss");
+
   const searchHistoryBlock = document.getElementById("search-history");
   const searchHistoryChips = document.getElementById("search-history-chips");
   const searchHistoryClear = document.getElementById("search-history-clear");
 
   const fullPlayer = document.getElementById("full-player");
+  const playerBackdrop = document.getElementById("player-backdrop");
+  const playerArtStage = document.getElementById("player-art-stage");
   const expandPlayer = document.getElementById("expand-player");
   const collapsePlayer = document.getElementById("collapse-player");
   const playerDock = document.querySelector(".player-dock");
+  const miniPlayerStage = document.getElementById("mini-player-stage");
+  const miniPlayer = document.getElementById("mini-player");
+  const miniToast = document.getElementById("mini-toast");
   const miniPlay = document.getElementById("mini-play");
   const miniNext = document.getElementById("mini-next");
   const miniCover = document.querySelector(".mini-player__cover");
@@ -209,7 +225,7 @@
     isBuffering: false,
     isShuffle: false,
     repeatMode: "none",
-    volume: 1.0,
+    volume: DEFAULT_VOLUME,
     userId: userId,
     favorites: new Map(),
   };
@@ -224,7 +240,7 @@
     one: "Повтор: один трек",
   };
 
-  let lastAudibleVolume = 1;
+  let lastAudibleVolume = DEFAULT_VOLUME;
   let isSeeking = false;
   let lastPositionUpdate = 0;
   let lastUserVolumeChange = 0;
@@ -238,7 +254,7 @@
   let retryAction = null;
 
   PlayerState.volume = readStoredVolume();
-  lastAudibleVolume = PlayerState.volume > 0 ? PlayerState.volume : 1;
+  lastAudibleVolume = PlayerState.volume > 0 ? PlayerState.volume : DEFAULT_VOLUME;
   audio.volume = PlayerState.volume;
 
   /* ---------- Small helpers ---------- */
@@ -253,6 +269,42 @@
     } catch {
       // Haptics are optional and unsupported in browsers.
     }
+  }
+
+  function hapticSelection() {
+    try {
+      if (typeof tg?.HapticFeedback?.selectionChanged === "function") {
+        tg.HapticFeedback.selectionChanged();
+        return;
+      }
+      tg?.HapticFeedback?.impactOccurred?.("light");
+    } catch {
+      // Haptics are optional and unsupported in browsers.
+    }
+  }
+
+  function hapticNotification(type = "success") {
+    try {
+      tg?.HapticFeedback?.notificationOccurred?.(type);
+    } catch {
+      // Haptics are optional and unsupported in browsers.
+    }
+  }
+
+  function updateTabIndicators() {
+    document.querySelectorAll(".tabs").forEach((tablist) => {
+      const active = tablist.querySelector(".tab.is-active");
+      if (!active) {
+        return;
+      }
+      const width = active.offsetWidth;
+      const offsetLeft = active.offsetLeft;
+      if (width > 0) {
+        tablist.classList.add("has-indicator");
+        tablist.style.setProperty("--ind-x", `${offsetLeft}px`);
+        tablist.style.setProperty("--ind-w", `${width}px`);
+      }
+    });
   }
 
   function initIcons() {
@@ -332,7 +384,7 @@
     } catch {
       // localStorage can be disabled in private/embedded contexts.
     }
-    return 1.0;
+    return DEFAULT_VOLUME;
   }
 
   function saveVolume(value) {
@@ -536,24 +588,126 @@
     }
   }
 
-  /* ---------- Telegram init & theme ---------- */
+  /* ---------- Telegram init, viewport & theme ---------- */
 
   function applyTheme() {
     const scheme = tg?.colorScheme === "light" ? "light" : "dark";
     document.documentElement.dataset.theme = scheme;
 
+    const metaTheme = document.querySelector('meta[name="theme-color"]');
+    if (metaTheme) {
+      const bg = tg?.themeParams?.bg_color || (scheme === "light" ? "#ffffff" : "#0c0e14");
+      metaTheme.setAttribute("content", bg);
+    }
+
     if (tg && typeof tg.setHeaderColor === "function") {
       try {
         tg.setHeaderColor("secondary_bg_color");
         tg.setBackgroundColor?.("bg_color");
+        tg.setBottomBarColor?.("bg_color");
       } catch {
         // Old Telegram clients do not support header/background colors.
       }
     }
   }
 
+  function syncTelegramViewport() {
+    if (!tg) {
+      return;
+    }
+    const root = document.documentElement.style;
+    const stableH = Number(tg.viewportStableHeight);
+    if (Number.isFinite(stableH) && stableH > 0) {
+      root.setProperty("--tg-viewport-stable-h", `${stableH}px`);
+    }
+
+    const safe = tg.safeAreaInset;
+    if (safe && typeof safe === "object") {
+      if (Number.isFinite(Number(safe.top))) {
+        root.setProperty("--safe-top", `${Math.max(0, Number(safe.top))}px`);
+      }
+      if (Number.isFinite(Number(safe.bottom))) {
+        root.setProperty("--safe-bottom", `${Math.max(0, Number(safe.bottom))}px`);
+      }
+    }
+
+    const contentSafe = tg.contentSafeAreaInset;
+    if (contentSafe && typeof contentSafe === "object") {
+      if (Number.isFinite(Number(contentSafe.top))) {
+        root.setProperty("--content-safe-top", `${Math.max(0, Number(contentSafe.top))}px`);
+      }
+      if (Number.isFinite(Number(contentSafe.bottom))) {
+        root.setProperty("--content-safe-bottom", `${Math.max(0, Number(contentSafe.bottom))}px`);
+      }
+    }
+  }
+
+  function handleTelegramBack() {
+    if (playlistCreateModal && !playlistCreateModal.hidden) {
+      closePlaylistCreateModal("");
+      return;
+    }
+    if (playlistMenu && !playlistMenu.hidden) {
+      closePlaylistMenu();
+      return;
+    }
+    if (fullPlayer?.classList.contains("is-open")) {
+      closePlayer();
+      return;
+    }
+    if (activeTab === "library" && openPlaylistId !== null) {
+      openPlaylistId = null;
+      openPlaylistTracks = [];
+      activateLibraryView("playlists");
+      if (playlistsLoaded) {
+        void loadPlaylists({ quiet: true });
+      }
+    }
+  }
+
+  function syncBackButton() {
+    const back = tg?.BackButton;
+    if (!back) {
+      return;
+    }
+    const shouldShow =
+      (playlistCreateModal && !playlistCreateModal.hidden) ||
+      (playlistMenu && !playlistMenu.hidden) ||
+      Boolean(fullPlayer?.classList.contains("is-open")) ||
+      (activeTab === "library" && openPlaylistId !== null);
+
+    try {
+      if (shouldShow) {
+        back.show?.();
+      } else {
+        back.hide?.();
+      }
+    } catch {
+      // BackButton may be unsupported in older WebViews.
+    }
+  }
+
+  let defaultBrandStatus = "Студия звука";
+
+  function syncBrandStatus() {
+    if (!brandStatus) {
+      return;
+    }
+    if (PlayerState.isPlaying) {
+      brandStatus.textContent = "В эфире";
+    } else {
+      brandStatus.textContent = defaultBrandStatus;
+    }
+  }
+
   function initTelegram() {
     PlayerState.userId = userId;
+
+    const firstName = String(tg?.initDataUnsafe?.user?.first_name || "").trim();
+    if (firstName) {
+      defaultBrandStatus = firstName;
+    }
+    syncBrandStatus();
 
     if (!tg) {
       applyTheme();
@@ -568,8 +722,23 @@
     }
 
     applyTheme();
+    syncTelegramViewport();
     if (typeof tg.onEvent === "function") {
       tg.onEvent("themeChanged", applyTheme);
+      tg.onEvent("viewportChanged", (event) => {
+        if (!event || event.isStateStable !== false) {
+          syncTelegramViewport();
+          updateTabIndicators();
+        }
+      });
+      tg.onEvent("safeAreaChanged", syncTelegramViewport);
+      tg.onEvent("contentSafeAreaChanged", syncTelegramViewport);
+    }
+
+    try {
+      tg.BackButton?.onClick?.(handleTelegramBack);
+    } catch {
+      // BackButton may be unavailable.
     }
   }
 
@@ -614,6 +783,9 @@
       panel.hidden = !active;
     });
 
+    window.requestAnimationFrame(updateTabIndicators);
+    syncBackButton();
+
     if (name === "library") {
       applyLibraryFilter();
       loadFavorites({ force: true });
@@ -626,14 +798,14 @@
   tabs.forEach((tab) => {
     tab.addEventListener("click", () => {
       activateTab(tab.dataset.tab);
-      haptic();
+      hapticSelection();
     });
   });
 
   tabTargets.forEach((button) => {
     button.addEventListener("click", () => {
       activateTab(button.dataset.tabTarget);
-      haptic();
+      hapticSelection();
     });
   });
 
@@ -721,11 +893,42 @@
     clearSearch.hidden = searchInput.value.length === 0;
   }
 
+  function setCatalogChartMode(isChart) {
+    if (catalogHero) {
+      catalogHero.hidden = !isChart;
+    }
+    if (trackList) {
+      trackList.classList.toggle("is-chart", isChart);
+    }
+  }
+
   function setSearchHeading(title) {
     if (searchTitle) {
       searchTitle.textContent = title;
     }
+    setCatalogChartMode(title === "Популярное");
   }
+
+  heroPlayBtn?.addEventListener("click", () => {
+    const source = popularTracks.length
+      ? popularTracks
+      : [...(trackList?.querySelectorAll(".track-card") || [])]
+          .map(getTrackFromCard)
+          .filter((track) => track.track_id);
+    if (!source.length) {
+      return;
+    }
+    haptic("medium");
+    queueSource = "catalog";
+    markUserPlaybackAction();
+    consecutiveTrackErrors = 0;
+    const currentId = PlayerState.queue[PlayerState.currentIndex]?.track_id;
+    if (currentId && currentId === source[0].track_id) {
+      togglePlay();
+      return;
+    }
+    setQueue(source, 0);
+  });
 
   function setSearchCount(text) {
     if (searchCount) {
@@ -755,6 +958,28 @@
     }
   }
 
+  function createSkeletonStack(count = 5) {
+    const stack = document.createElement("div");
+    stack.className = "skeleton-stack";
+    stack.setAttribute("aria-hidden", "true");
+    for (let i = 0; i < count; i += 1) {
+      const row = document.createElement("div");
+      row.className = "skeleton-row";
+      const thumb = document.createElement("span");
+      thumb.className = "skeleton-row__thumb";
+      const lines = document.createElement("div");
+      lines.className = "skeleton-row__lines";
+      const l1 = document.createElement("span");
+      l1.className = "skeleton-row__line skeleton-row__line--title";
+      const l2 = document.createElement("span");
+      l2.className = "skeleton-row__line skeleton-row__line--sub";
+      lines.append(l1, l2);
+      row.append(thumb, lines);
+      stack.append(row);
+    }
+    return stack;
+  }
+
   function showCatalogSpinner(text = "Загрузка треков…") {
     if (!trackList) {
       return;
@@ -775,7 +1000,7 @@
     label.textContent = text;
 
     spinner.append(ring, label);
-    trackList.replaceChildren(spinner);
+    trackList.replaceChildren(spinner, createSkeletonStack(5));
     trackList.setAttribute("aria-busy", "true");
   }
 
@@ -830,8 +1055,9 @@
 
     try {
       const payload = await fetchJson(
-        `/api/search?q=${encodeURIComponent(query)}&limit=${SEARCH_LIMIT}` +
-          `&user_id=${encodeURIComponent(String(PlayerState.userId))}`,
+        authenticatedUrl(
+          `/api/search?q=${encodeURIComponent(query)}&limit=${SEARCH_LIMIT}`
+        ),
         {
           signal: controller.signal,
           timeoutMs: API_TIMEOUT_MS,
@@ -850,6 +1076,7 @@
       renderTracks(tracks);
       syncQueueFromCards({
         preserveCurrent: Boolean(audio.src || pendingResume),
+        onlyIfCatalog: true,
       });
       setSearchCount(pluralizeTracks(tracks.length));
 
@@ -926,6 +1153,7 @@
           renderTracks(tracks);
           syncQueueFromCards({
             preserveCurrent: Boolean(audio.src || pendingResume),
+            onlyIfCatalog: true,
           });
           setSearchCount(pluralizeTracks(tracks.length));
           hideSearchEmpty();
@@ -982,6 +1210,7 @@
     renderTracks(popularTracks);
     syncQueueFromCards({
       preserveCurrent: Boolean(audio.src || pendingResume),
+      onlyIfCatalog: true,
     });
     setSearchCount(pluralizeTracks(popularTracks.length));
     trackList?.setAttribute("aria-busy", "false");
@@ -1293,9 +1522,13 @@
     if (waveModePersonal) {
       waveModePersonal.hidden = waveMode !== "personal";
     }
+    window.requestAnimationFrame(updateTabIndicators);
   }
 
   function renderWaveChips() {
+    if (waveStage) {
+      waveStage.dataset.vibe = waveVibe;
+    }
     if (!waveMoodChips) {
       return;
     }
@@ -1346,7 +1579,7 @@
     label.textContent = text;
 
     spinner.append(ring, label);
-    waveList.replaceChildren(spinner);
+    waveList.replaceChildren(spinner, createSkeletonStack(4));
     waveList.setAttribute("aria-busy", "true");
   }
 
@@ -1380,26 +1613,33 @@
 
   function setWaveButtonsBusy(busy) {
     waveLaunchButtons().forEach((button) => {
+      const label = button.querySelector("span") || button;
       if (busy) {
         if (!button.dataset.idleText) {
-          button.dataset.idleText = button.textContent || "";
+          button.dataset.idleText = label.textContent || "";
         }
         button.disabled = true;
-        button.textContent = "Собираем волну…";
+        label.textContent = "Собираем волну…";
       } else {
         button.disabled = false;
         if (button.dataset.idleText) {
-          button.textContent = button.dataset.idleText;
+          label.textContent = button.dataset.idleText;
           delete button.dataset.idleText;
         }
       }
     });
   }
 
+  let waveAppendAbort = null;
+
   async function runWave(url, source = waveSource) {
     const requestId = ++waveRequestId;
     if (waveAbort) {
       waveAbort.abort();
+    }
+    if (waveAppendAbort) {
+      waveAppendAbort.abort();
+      waveAppendAbort = null;
     }
     const controller = new AbortController();
     waveAbort = controller;
@@ -1544,19 +1784,32 @@
   }
 
   async function appendMoreWaveTracks() {
-    if (queueSource !== "wave") {
+    if (
+      queueSource !== "wave" ||
+      PlayerState.queue.length >= WAVE_MAX_QUEUE_TRACKS
+    ) {
       return;
     }
     if (waveAppending) {
       return wavePendingAppend;
     }
+    const reqId = waveRequestId;
+    if (waveAppendAbort) {
+      waveAppendAbort.abort();
+    }
+    const controller = new AbortController();
+    waveAppendAbort = controller;
     waveAppending = true;
     wavePendingAppend = (async () => {
       try {
         const payload = await fetchJson(currentWaveUrl(), {
+          signal: controller.signal,
           timeoutMs: WAVE_TIMEOUT_MS,
           retries: 1,
         });
+        if (reqId !== waveRequestId || queueSource !== "wave") {
+          return;
+        }
         const known = waveTrackIds();
         const fresh = (Array.isArray(payload) ? payload : [])
           .map(normalizeTrack)
@@ -1579,8 +1832,13 @@
         setWaveCount(pluralizeTracks(PlayerState.queue.length));
         savePlayerState();
       } catch (error) {
-        console.error("Wave append failed:", error);
+        if (error?.name !== "AbortError") {
+          console.error("Wave append failed:", error);
+        }
       } finally {
+        if (waveAppendAbort === controller) {
+          waveAppendAbort = null;
+        }
         waveAppending = false;
         wavePendingAppend = null;
       }
@@ -1606,8 +1864,14 @@
     });
   }
 
-  window.addEventListener("resize", setupMarquee);
-  document.fonts?.ready?.then(setupMarquee).catch(() => {});
+  window.addEventListener("resize", () => {
+    setupMarquee();
+    updateTabIndicators();
+  });
+  document.fonts?.ready?.then(() => {
+    setupMarquee();
+    updateTabIndicators();
+  }).catch(() => {});
 
   /* ---------- Queue ---------- */
 
@@ -1846,6 +2110,9 @@
       libraryViewTracks.hidden = name !== "tracks";
     }
 
+    window.requestAnimationFrame(updateTabIndicators);
+    syncBackButton();
+
     if (name === "playlists") {
       loadPlaylists();
     }
@@ -1982,6 +2249,64 @@
     return playlist;
   }
 
+  let playlistCreateResolver = null;
+
+  function closePlaylistCreateModal(result = "") {
+    if (!playlistCreateModal) {
+      return;
+    }
+    playlistCreateModal.hidden = true;
+    const resolve = playlistCreateResolver;
+    playlistCreateResolver = null;
+    syncBackButton();
+    if (typeof resolve === "function") {
+      resolve(result);
+    }
+  }
+
+  function promptPlaylistTitle() {
+    if (!playlistCreateModal || !playlistCreateInput || !playlistCreateForm) {
+      return Promise.resolve(askPlaylistTitle());
+    }
+
+    if (typeof playlistCreateResolver === "function") {
+      closePlaylistCreateModal("");
+    }
+
+    playlistCreateInput.value = "";
+    playlistCreateModal.hidden = false;
+    syncBackButton();
+    haptic();
+
+    window.setTimeout(() => {
+      playlistCreateInput.focus();
+    }, 60);
+
+    return new Promise((resolve) => {
+      playlistCreateResolver = resolve;
+    });
+  }
+
+  playlistCreateForm?.addEventListener("submit", (event) => {
+    event.preventDefault();
+    const cleaned = String(playlistCreateInput?.value ?? "").trim();
+    closePlaylistCreateModal(cleaned || "Новый плейлист");
+  });
+
+  playlistCreateCancel?.addEventListener("click", () => {
+    closePlaylistCreateModal("");
+  });
+
+  playlistCreateDismiss?.addEventListener("click", () => {
+    closePlaylistCreateModal("");
+  });
+
+  playlistCreateModal?.addEventListener("click", (event) => {
+    if (event.target.closest("[data-close-playlist-create]")) {
+      closePlaylistCreateModal("");
+    }
+  });
+
   function askPlaylistTitle() {
     let value = null;
     try {
@@ -1996,16 +2321,17 @@
   }
 
   async function createPlaylist() {
-    const title = askPlaylistTitle();
+    const title = await promptPlaylistTitle();
     if (!title) {
       return;
     }
 
     try {
       await createPlaylistRequest(title);
-      haptic("medium");
+      hapticNotification("success");
     } catch (error) {
       console.error("Playlist creation failed:", error);
+      hapticNotification("error");
     }
   }
 
@@ -2246,6 +2572,7 @@
     playlistMenuTrack = normalized;
     renderPlaylistMenu();
     playlistMenu.hidden = false;
+    syncBackButton();
     haptic();
 
     if (!playlistsLoaded) {
@@ -2259,6 +2586,7 @@
     }
     playlistMenu.hidden = true;
     playlistMenuTrack = null;
+    syncBackButton();
   }
 
   playlistMenu?.addEventListener("click", async (event) => {
@@ -2321,21 +2649,21 @@
       return;
     }
 
-    const title = askPlaylistTitle();
+    const track = playlistMenuTrack;
+    closePlaylistMenu();
+    const title = await promptPlaylistTitle();
     if (!title) {
       return;
     }
 
-    const track = playlistMenuTrack;
     try {
       const playlist = await createPlaylistRequest(title);
       await addTrackToPlaylistRequest(playlist.id, track);
       updatePlaylistCount(playlist.id, 1);
-      haptic("medium");
+      hapticNotification("success");
     } catch (error) {
       console.error("Creating playlist for track failed:", error);
-    } finally {
-      closePlaylistMenu();
+      hapticNotification("error");
     }
   });
 
@@ -2364,9 +2692,7 @@
 
     try {
       const payload = await fetchJson(
-        `/api/favorites?user_id=${encodeURIComponent(
-          String(PlayerState.userId)
-        )}`,
+        authenticatedUrl("/api/favorites"),
         {
           signal: controller.signal,
           timeoutMs: 12000,
@@ -2460,7 +2786,7 @@
     const normalized = normalizeTrack(track);
     const trackId = normalized.track_id;
     if (!trackId || pendingLikeRequests.has(trackId)) {
-      return;
+      return false;
     }
 
     const wasFavorite = isFavorite(trackId);
@@ -2481,9 +2807,9 @@
     try {
       const payload = await fetchJson(
         wasFavorite
-          ? `/api/favorites?track_id=${encodeURIComponent(
-              trackId
-            )}&user_id=${encodeURIComponent(String(PlayerState.userId))}`
+          ? authenticatedUrl(
+              `/api/favorites?track_id=${encodeURIComponent(trackId)}`
+            )
           : "/api/favorites",
         {
           method: wasFavorite ? "DELETE" : "POST",
@@ -2506,6 +2832,7 @@
       favoritesRevision += 1;
       renderLibrary();
       syncLikeUI();
+      return true;
     } catch (error) {
       console.error("Favorite update failed:", error);
 
@@ -2517,6 +2844,7 @@
       favoritesRevision += 1;
       renderLibrary();
       syncLikeUI();
+      return false;
     } finally {
       pendingLikeRequests.delete(trackId);
       button?.removeAttribute("aria-busy");
@@ -2537,9 +2865,23 @@
     });
   }
 
-  function syncQueueFromCards({ preserveCurrent = false } = {}) {
+  function syncQueueFromCards({
+    preserveCurrent = false,
+    onlyIfCatalog = false,
+  } = {}) {
     if (!trackList) {
       return;
+    }
+    if (
+      onlyIfCatalog &&
+      queueSource !== "catalog" &&
+      PlayerState.queue.length > 0
+    ) {
+      return;
+    }
+    if (waveAppendAbort) {
+      waveAppendAbort.abort();
+      waveAppendAbort = null;
     }
     queueSource = "catalog";
 
@@ -2637,39 +2979,155 @@
       return;
     }
 
+    const isFullCover = element === playerCover;
     const proxied = thumbUrl(thumbnail);
     if (!proxied) {
       element.style.removeProperty("background-image");
       element.classList.remove("has-image");
+      if (isFullCover && playerBackdrop) {
+        playerBackdrop.style.removeProperty("background-image");
+        playerBackdrop.classList.remove("has-image");
+      }
       return;
     }
 
     const probe = new Image();
     probe.onload = () => {
-      element.style.backgroundImage = `url("${String(proxied).replace(
-        /"/g,
-        "%22"
-      )}")`;
+      const bg = `url("${String(proxied).replace(/"/g, "%22")}")`;
+      element.style.backgroundImage = bg;
       element.classList.add("has-image");
+      if (isFullCover && playerBackdrop) {
+        playerBackdrop.style.backgroundImage = bg;
+        playerBackdrop.classList.add("has-image");
+      }
     };
     probe.onerror = () => {
       element.style.removeProperty("background-image");
       element.classList.remove("has-image");
+      if (isFullCover && playerBackdrop) {
+        playerBackdrop.style.removeProperty("background-image");
+        playerBackdrop.classList.remove("has-image");
+      }
     };
     probe.src = proxied;
+  }
+
+  let playerDockHideTimer = null;
+  let miniToastTimer = null;
+
+  function showMiniToast(text, iconName = "heart") {
+    if (!miniToast) {
+      return;
+    }
+    if (miniToastTimer !== null) {
+      window.clearTimeout(miniToastTimer);
+      miniToastTimer = null;
+    }
+    miniToast.innerHTML = "";
+    const glyph = document.createElement("i");
+    glyph.dataset.lucide = iconName;
+    const label = document.createElement("span");
+    label.textContent = text;
+    miniToast.append(glyph, label);
+    miniToast.hidden = false;
+    initIcons();
+
+    miniToastTimer = window.setTimeout(() => {
+      miniToastTimer = null;
+      if (miniToast) {
+        miniToast.hidden = true;
+      }
+    }, 1500);
   }
 
   function showPlayerDock() {
     if (!playerDock) {
       return;
     }
+    if (playerDockHideTimer !== null) {
+      window.clearTimeout(playerDockHideTimer);
+      playerDockHideTimer = null;
+    }
+    if (miniPlayer) {
+      miniPlayer.style.removeProperty("--swipe-x");
+      miniPlayer.style.removeProperty("--swipe-y");
+      miniPlayer.style.removeProperty("opacity");
+      miniPlayer.classList.remove("is-swiping", "is-skip-out");
+    }
+    if (miniPlayerStage) {
+      delete miniPlayerStage.dataset.swipeDir;
+      miniPlayerStage.classList.remove("is-armed");
+    }
     playerDock.hidden = false;
-    playerDock.classList.add("is-visible");
+    window.requestAnimationFrame(() => {
+      playerDock.classList.add("is-visible");
+    });
+  }
+
+  function hidePlayerDock() {
+    if (activeStreamAbort) {
+      activeStreamAbort.abort();
+      activeStreamAbort = null;
+    }
+    bgPausedByUser = true;
+    bgStopKeepAlive();
+    try {
+      if (!audio.paused) {
+        audio.pause();
+      }
+    } catch {
+      // Ignore pause errors.
+    }
+
+    PlayerState.isPlaying = false;
+    PlayerState.isBuffering = false;
+    PlayerState.currentIndex = -1;
+    pendingResume = null;
+    renderPlayState();
+    markCurrentCard();
+    setMediaPlaybackState("none");
+    savePlayerState({ force: true, position: 0 });
+
+    if (miniToastTimer !== null) {
+      window.clearTimeout(miniToastTimer);
+      miniToastTimer = null;
+    }
+    if (miniToast) {
+      miniToast.hidden = true;
+    }
+    if (miniPlayerStage) {
+      delete miniPlayerStage.dataset.swipeDir;
+      miniPlayerStage.classList.remove("is-armed");
+    }
+    if (miniPlayer) {
+      miniPlayer.style.removeProperty("--swipe-x");
+      miniPlayer.style.removeProperty("--swipe-y");
+      miniPlayer.style.removeProperty("opacity");
+      miniPlayer.classList.remove("is-swiping", "is-skip-out");
+    }
+
+    if (!playerDock) {
+      return;
+    }
+    playerDock.classList.remove("is-visible");
+    if (playerDockHideTimer !== null) {
+      window.clearTimeout(playerDockHideTimer);
+    }
+    playerDockHideTimer = window.setTimeout(() => {
+      playerDockHideTimer = null;
+      if (playerDock && !playerDock.classList.contains("is-visible")) {
+        playerDock.hidden = true;
+      }
+    }, 320);
   }
 
   function buildTrackCard(track, index) {
     const card = document.createElement("article");
     card.className = "track-card";
+    if (index < 8) {
+      card.classList.add("track-card--enter");
+      card.style.setProperty("--stagger-index", String(index));
+    }
     card.dataset.trackId = track.track_id;
     card.dataset.title = track.title;
     card.dataset.artist = track.artist;
@@ -2699,6 +3157,12 @@
       });
       cover.append(image);
     }
+
+    const eq = document.createElement("span");
+    eq.className = "track-card__eq";
+    eq.setAttribute("aria-hidden", "true");
+    eq.innerHTML = '<span class="eq-bars"><span></span><span></span><span></span></span>';
+    cover.append(eq);
 
     const body = document.createElement("div");
     body.className = "track-card__body";
@@ -2782,9 +3246,6 @@
 
     const artist = track.artist || "Неизвестный исполнитель";
 
-    if (playerTitle) {
-      playerTitle.textContent = track.title;
-    }
     if (playerArtist) {
       playerArtist.textContent = artist;
     }
@@ -2840,6 +3301,9 @@
   function renderPlayState() {
     const icon = PlayerState.isPlaying ? "pause" : "play";
     const label = PlayerState.isPlaying ? "Пауза" : "Воспроизвести";
+
+    document.body.classList.toggle("is-playing", PlayerState.isPlaying);
+    syncBrandStatus();
 
     [miniPlay, playButton].forEach((button) => {
       if (!button) {
@@ -2900,7 +3364,11 @@
     pendingSeekSeconds =
       Number(resumePosition) > 0 ? Number(resumePosition) : 0;
 
-    if (queueSource === "wave" && index >= PlayerState.queue.length - 2) {
+    if (
+      queueSource === "wave" &&
+      PlayerState.queue.length < WAVE_MAX_QUEUE_TRACKS &&
+      index >= PlayerState.queue.length - 2
+    ) {
       void appendMoreWaveTracks();
     }
 
@@ -3028,6 +3496,7 @@
     }
 
     if (audio.paused) {
+      showPlayerDock();
       audio.play()?.catch?.(handlePlaybackFailure);
     } else {
       audio.pause();
@@ -3071,7 +3540,11 @@
       if (queueSource !== "wave") {
         next = 0;
       } else {
+        const reqId = waveRequestId;
         await appendMoreWaveTracks();
+        if (reqId !== waveRequestId || queueSource !== "wave") {
+          return;
+        }
         const grownLength = PlayerState.queue.length;
         next = grownLength > length ? Math.min(next, grownLength - 1) : 0;
       }
@@ -3242,7 +3715,6 @@
   let bgPausedByUser = false;
   let bgPlayingWhenHidden = false;
   let bgKeepAliveAudio = null;
-  let bgMediaHooked = false;
 
   function bgResetPrefetch() {
     if (bgPrefetch.abort) {
@@ -3497,61 +3969,6 @@
 
   /* --- учёт «пользователь сам поставил паузу» (кнопки + шторка/гарнитура) --- */
 
-  function bgHookMediaSession() {
-    if (bgMediaHooked || !("mediaSession" in navigator)) {
-      return;
-    }
-    bgMediaHooked = true;
-    const ms = navigator.mediaSession;
-    const set = (action, handler) => {
-      try { ms.setActionHandler(action, handler); } catch { /* unsupported */ }
-    };
-    set("play", () => {
-      bgPausedByUser = false;
-      markUserPlaybackAction();
-      if (PlayerState.currentIndex === -1 || !audio.src) {
-        togglePlay();
-      } else {
-        audio.play()?.catch?.(handlePlaybackFailure);
-      }
-    });
-    set("pause", () => {
-      bgPausedByUser = true;
-      markUserPlaybackAction();
-      audio.pause();
-    });
-    set("stop", () => {
-      bgPausedByUser = true;
-      markUserPlaybackAction();
-      audio.pause();
-      try { audio.currentTime = 0; } catch { /* ignore */ }
-      PlayerState.isPlaying = false;
-      renderPlayState();
-      updateTimeline();
-      setMediaPlaybackState("none");
-    });
-  }
-
-  audio.addEventListener("play", () => {
-    bgPausedByUser = false;
-    bgHookMediaSession();
-    bgStartKeepAlive();
-  });
-
-  audio.addEventListener("playing", () => {
-    bgEnsurePrefetch();
-  });
-
-  audio.addEventListener("timeupdate", () => {
-    bgEnsurePrefetch();
-  });
-
-  audio.addEventListener("pause", () => {
-    if (bgPausedByUser) {
-      bgStopKeepAlive();
-    }
-  });
-
   document.addEventListener("click", (event) => {
     const target = event.target instanceof Element ? event.target : null;
     if (!target) {
@@ -3575,30 +3992,6 @@
       bgPausedByUser = false;
     }
   }, true);
-
-  document.addEventListener("visibilitychange", () => {
-    if (document.visibilityState === "hidden") {
-      bgPlayingWhenHidden = PlayerState.isPlaying && !audio.paused;
-      return;
-    }
-    // Экран разблокировали: если трек доиграл в «заморозке» и следующий
-    // не стартовал — догоняем очередь автоматически.
-    bgEnsurePrefetch();
-    if (bgPausedByUser || PlayerState.currentIndex < 0) {
-      return;
-    }
-    if (audio.ended && PlayerState.queue.length) {
-      void nextTrack({ fromEnded: true });
-      return;
-    }
-    if (bgPlayingWhenHidden && audio.paused && audio.src && !audio.error) {
-      audio.play()?.catch?.(() => {});
-    }
-  });
-
-  window.addEventListener("pagehide", () => {
-    bgStopKeepAlive();
-  });
 
   /* ---------- Timeline & volume ---------- */
 
@@ -3793,6 +4186,7 @@
 
     const handlers = {
       play: () => {
+        bgPausedByUser = false;
         markUserPlaybackAction();
         if (PlayerState.currentIndex === -1 || !audio.src) {
           togglePlay();
@@ -3800,8 +4194,14 @@
           audio.play()?.catch?.(handlePlaybackFailure);
         }
       },
-      pause: () => audio.pause(),
+      pause: () => {
+        bgPausedByUser = true;
+        markUserPlaybackAction();
+        audio.pause();
+      },
       stop: () => {
+        bgPausedByUser = true;
+        markUserPlaybackAction();
         audio.pause();
         try {
           audio.currentTime = 0;
@@ -3864,9 +4264,12 @@
     renderPlayState();
     setMediaPlaybackState("playing");
     setPlayerStatus("Сейчас играет");
+    bgEnsurePrefetch();
   });
 
   audio.addEventListener("play", () => {
+    bgPausedByUser = false;
+    bgStartKeepAlive();
     if (Math.abs(audio.volume - PlayerState.volume) > 0.001) {
       audio.volume = PlayerState.volume;
     }
@@ -3883,6 +4286,9 @@
     if (!audio.ended) {
       setMediaPlaybackState("paused");
     }
+    if (bgPausedByUser) {
+      bgStopKeepAlive();
+    }
     savePlayerState({ force: true });
   });
 
@@ -3891,6 +4297,7 @@
       updateTimeline();
     }
     savePlayerState();
+    bgEnsurePrefetch();
   });
 
   audio.addEventListener("loadedmetadata", handleMetadata);
@@ -3906,16 +4313,19 @@
     }
   });
 
-  /* ---------- Player open / close ---------- */
+  /* ---------- Player open / close & swipe gesture ---------- */
 
   function openPlayer() {
     if (!fullPlayer) {
       return;
     }
+    fullPlayer.style.removeProperty("--drag-y");
+    fullPlayer.classList.remove("is-dragging");
     fullPlayer.classList.add("is-open");
     fullPlayer.setAttribute("aria-hidden", "false");
     fullPlayer.inert = false;
     setupMarquee();
+    syncBackButton();
     haptic();
   }
 
@@ -3923,16 +4333,329 @@
     if (!fullPlayer) {
       return;
     }
-    fullPlayer.classList.remove("is-open");
+    fullPlayer.style.removeProperty("--drag-y");
+    fullPlayer.classList.remove("is-dragging", "is-open");
     fullPlayer.setAttribute("aria-hidden", "true");
     fullPlayer.inert = true;
+    syncBackButton();
   }
 
-  expandPlayer?.addEventListener("click", openPlayer);
+  (function setupPlayerSwipeDown() {
+    if (!fullPlayer) {
+      return;
+    }
+    let startY = 0;
+    let deltaY = 0;
+    let startAt = 0;
+    let dragging = false;
+
+    fullPlayer.addEventListener("pointerdown", (event) => {
+      if (!fullPlayer.classList.contains("is-open")) {
+        return;
+      }
+      if (
+        event.target instanceof Element &&
+        event.target.closest("button, input, .range, .volume, .transport")
+      ) {
+        return;
+      }
+      startY = event.clientY;
+      deltaY = 0;
+      startAt = Date.now();
+      dragging = true;
+    });
+
+    fullPlayer.addEventListener("pointermove", (event) => {
+      if (!dragging) {
+        return;
+      }
+      const nextDelta = Math.max(0, event.clientY - startY);
+      deltaY = nextDelta;
+      if (nextDelta > 6) {
+        fullPlayer.classList.add("is-dragging");
+        fullPlayer.style.setProperty("--drag-y", `${nextDelta}px`);
+      }
+    });
+
+    function finishDrag() {
+      if (!dragging) {
+        return;
+      }
+      dragging = false;
+      fullPlayer.classList.remove("is-dragging");
+      const elapsed = Math.max(1, Date.now() - startAt);
+      const velocity = deltaY / elapsed;
+      if (deltaY > 96 || (deltaY > 36 && velocity > 0.45)) {
+        closePlayer();
+      } else {
+        fullPlayer.style.removeProperty("--drag-y");
+      }
+      deltaY = 0;
+    }
+
+    fullPlayer.addEventListener("pointerup", finishDrag);
+    fullPlayer.addEventListener("pointercancel", finishDrag);
+  })();
+
+  let suppressMiniClick = false;
+
+  async function addCurrentTrackToCollection() {
+    const track = PlayerState.queue[PlayerState.currentIndex];
+    if (!track?.track_id) {
+      return;
+    }
+    if (isFavorite(track.track_id)) {
+      showMiniToast("Уже в коллекции", "heart");
+      haptic("light");
+      return;
+    }
+    const saved = await toggleFavorite(track);
+    if (saved) {
+      showMiniToast("Добавлено в коллекцию", "heart");
+      hapticNotification("success");
+    } else {
+      showMiniToast("Не удалось добавить", "alert-circle");
+      hapticNotification("error");
+    }
+  }
+
+  (function setupMiniPlayerGestures() {
+    if (!miniPlayer) {
+      return;
+    }
+
+    const SWIPE_THRESHOLD_X = 64;
+    const SWIPE_THRESHOLD_DOWN = 52;
+    const SWIPE_THRESHOLD_UP = 56;
+    const FAST_VELOCITY = 0.45;
+
+    let tracking = false;
+    let pointerId = null;
+    let startX = 0;
+    let startY = 0;
+    let dx = 0;
+    let dy = 0;
+    let startAt = 0;
+    let axis = "";
+    let wasArmed = false;
+
+    function clearGestureVisuals() {
+      miniPlayer.classList.remove("is-swiping");
+      miniPlayer.style.removeProperty("--swipe-x");
+      miniPlayer.style.removeProperty("--swipe-y");
+      miniPlayer.style.removeProperty("opacity");
+      if (miniPlayerStage) {
+        delete miniPlayerStage.dataset.swipeDir;
+        miniPlayerStage.classList.remove("is-armed");
+      }
+    }
+
+    miniPlayer.addEventListener("pointerdown", (event) => {
+      if (event.button !== 0 && event.pointerType === "mouse") {
+        return;
+      }
+      if (
+        event.target instanceof Element &&
+        event.target.closest(".mini-player__controls")
+      ) {
+        return;
+      }
+      tracking = true;
+      pointerId = event.pointerId;
+      startX = event.clientX;
+      startY = event.clientY;
+      dx = 0;
+      dy = 0;
+      startAt = Date.now();
+      axis = "";
+      wasArmed = false;
+    });
+
+    miniPlayer.addEventListener("pointermove", (event) => {
+      if (!tracking || event.pointerId !== pointerId) {
+        return;
+      }
+      dx = event.clientX - startX;
+      dy = event.clientY - startY;
+
+      if (!axis) {
+        if (Math.hypot(dx, dy) < 8) {
+          return;
+        }
+        axis = Math.abs(dx) >= Math.abs(dy) ? "x" : "y";
+        suppressMiniClick = true;
+        miniPlayer.classList.add("is-swiping");
+        try {
+          miniPlayer.setPointerCapture?.(pointerId);
+        } catch {
+          // Ignore pointer capture errors.
+        }
+      }
+
+      if (axis === "x") {
+        const sign = dx < 0 ? -1 : 1;
+        const absX = Math.abs(dx);
+        const damped =
+          absX <= 105 ? absX : 105 + (absX - 105) * 0.35;
+        miniPlayer.style.setProperty("--swipe-x", `${sign * damped}px`);
+        miniPlayer.style.removeProperty("--swipe-y");
+        miniPlayer.style.removeProperty("opacity");
+
+        const dir = dx > 0 ? "right" : "left";
+        const armed = absX >= SWIPE_THRESHOLD_X;
+        if (miniPlayerStage) {
+          miniPlayerStage.dataset.swipeDir = dir;
+          miniPlayerStage.classList.toggle("is-armed", armed);
+        }
+        if (armed && !wasArmed) {
+          wasArmed = true;
+          hapticSelection();
+        } else if (!armed) {
+          wasArmed = false;
+        }
+      } else if (axis === "y") {
+        miniPlayer.style.removeProperty("--swipe-x");
+        if (dy > 0) {
+          const dampedY = dy <= 90 ? dy : 90 + (dy - 90) * 0.4;
+          miniPlayer.style.setProperty("--swipe-y", `${dampedY}px`);
+          miniPlayer.style.opacity = String(
+            Math.max(0.32, 1 - dampedY / 145)
+          );
+          const armed = dy >= SWIPE_THRESHOLD_DOWN;
+          if (miniPlayerStage) {
+            miniPlayerStage.dataset.swipeDir = "down";
+            miniPlayerStage.classList.toggle("is-armed", armed);
+          }
+          if (armed && !wasArmed) {
+            wasArmed = true;
+            hapticSelection();
+          } else if (!armed) {
+            wasArmed = false;
+          }
+        } else {
+          const dampedUp = Math.max(-36, dy * 0.4);
+          miniPlayer.style.setProperty("--swipe-y", `${dampedUp}px`);
+          miniPlayer.style.removeProperty("opacity");
+          if (miniPlayerStage) {
+            delete miniPlayerStage.dataset.swipeDir;
+            miniPlayerStage.classList.remove("is-armed");
+          }
+        }
+      }
+    });
+
+    function finishMiniSwipe(event) {
+      if (!tracking || (event.pointerId !== undefined && event.pointerId !== pointerId)) {
+        return;
+      }
+      tracking = false;
+      const hadAxis = axis;
+      const finalDx = dx;
+      const finalDy = dy;
+      const elapsed = Math.max(1, Date.now() - startAt);
+
+      if (pointerId !== null) {
+        try {
+          if (miniPlayer.hasPointerCapture?.(pointerId)) {
+            miniPlayer.releasePointerCapture(pointerId);
+          }
+        } catch {
+          // Ignore release errors.
+        }
+      }
+      pointerId = null;
+      axis = "";
+
+      if (hadAxis) {
+        window.setTimeout(() => {
+          suppressMiniClick = false;
+        }, 80);
+      } else {
+        suppressMiniClick = false;
+      }
+
+      if (event.type === "pointercancel" || !hadAxis) {
+        clearGestureVisuals();
+        return;
+      }
+
+      if (hadAxis === "x") {
+        const vx = Math.abs(finalDx) / elapsed;
+        const triggeredRight =
+          finalDx >= SWIPE_THRESHOLD_X ||
+          (finalDx >= 30 && vx >= FAST_VELOCITY);
+        const triggeredLeft =
+          finalDx <= -SWIPE_THRESHOLD_X ||
+          (finalDx <= -30 && vx >= FAST_VELOCITY);
+
+        if (triggeredRight) {
+          clearGestureVisuals();
+          addCurrentTrackToCollection();
+          return;
+        }
+
+        if (triggeredLeft) {
+          miniPlayer.classList.remove("is-swiping");
+          miniPlayer.style.removeProperty("--swipe-x");
+          miniPlayer.classList.add("is-skip-out");
+          if (miniPlayerStage) {
+            delete miniPlayerStage.dataset.swipeDir;
+            miniPlayerStage.classList.remove("is-armed");
+          }
+          haptic("medium");
+          markUserPlaybackAction();
+          bgPausedByUser = false;
+          consecutiveTrackErrors = 0;
+          window.setTimeout(() => {
+            miniPlayer.classList.remove("is-skip-out");
+            void nextTrack();
+          }, 150);
+          return;
+        }
+      } else if (hadAxis === "y") {
+        const vy = Math.abs(finalDy) / elapsed;
+        if (
+          finalDy >= SWIPE_THRESHOLD_DOWN ||
+          (finalDy >= 26 && vy >= FAST_VELOCITY)
+        ) {
+          clearGestureVisuals();
+          haptic("light");
+          hidePlayerDock();
+          return;
+        }
+        if (
+          finalDy <= -SWIPE_THRESHOLD_UP ||
+          (finalDy <= -28 && vy >= FAST_VELOCITY)
+        ) {
+          clearGestureVisuals();
+          openPlayer();
+          return;
+        }
+      }
+
+      clearGestureVisuals();
+    }
+
+    miniPlayer.addEventListener("pointerup", finishMiniSwipe);
+    miniPlayer.addEventListener("pointercancel", finishMiniSwipe);
+  })();
+
+  expandPlayer?.addEventListener("click", (event) => {
+    if (suppressMiniClick) {
+      event.preventDefault();
+      event.stopPropagation();
+      return;
+    }
+    openPlayer();
+  });
   collapsePlayer?.addEventListener("click", closePlayer);
 
   document.addEventListener("keydown", (event) => {
     if (event.key !== "Escape") {
+      return;
+    }
+    if (playlistCreateModal && !playlistCreateModal.hidden) {
+      closePlaylistCreateModal("");
       return;
     }
     if (playlistMenu && !playlistMenu.hidden) {
@@ -3949,10 +4672,26 @@
   function flushPlayerState() {
     savePlayerState({ force: true });
   }
-  window.addEventListener("pagehide", flushPlayerState);
+  window.addEventListener("pagehide", () => {
+    flushPlayerState();
+    bgStopKeepAlive();
+  });
   document.addEventListener("visibilitychange", () => {
     if (document.visibilityState === "hidden") {
+      bgPlayingWhenHidden = PlayerState.isPlaying && !audio.paused;
       flushPlayerState();
+      return;
+    }
+    bgEnsurePrefetch();
+    if (bgPausedByUser || PlayerState.currentIndex < 0) {
+      return;
+    }
+    if (audio.ended && PlayerState.queue.length) {
+      void nextTrack({ fromEnded: true });
+      return;
+    }
+    if (bgPlayingWhenHidden && audio.paused && audio.src && !audio.error) {
+      audio.play()?.catch?.(() => {});
     }
   });
 
@@ -4086,7 +4825,7 @@
       lastAudibleVolume = PlayerState.volume;
       setVolume(0);
     } else {
-      setVolume(lastAudibleVolume || 1);
+      setVolume(lastAudibleVolume || DEFAULT_VOLUME);
     }
     haptic();
   });
@@ -4179,6 +4918,7 @@
   initTelegram();
   initIcons();
   setupMarquee();
+  updateTabIndicators();
   setupMediaSession();
 
   setWaveMode("mood");
@@ -4199,6 +4939,7 @@
     renderTracks(popularTracks);
     syncQueueFromCards({
       preserveCurrent: Boolean(audio.src || pendingResume),
+      onlyIfCatalog: true,
     });
     setSearchCount(pluralizeTracks(popularTracks.length));
     hideSearchEmpty();

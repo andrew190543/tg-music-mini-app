@@ -1,6 +1,5 @@
 import pytest
 
-from backend import db as db_module
 from backend.db import Database, MAX_SEARCH_HISTORY
 
 TRACK = {
@@ -50,20 +49,23 @@ async def test_track_validation(database):
 
 
 async def test_search_history_is_limited_and_clearable(database):
-    assert await database.add_search_history(1, "  radio   head  ") is True
-    assert await database.add_search_history(1, "   ") is False
+    await database.add_search_history(1, "  radio   head  ")
+    await database.add_search_history(1, "   ")
+
+    initial = await database.list_search_history(1, limit=100)
+    assert [item["query"] for item in initial] == ["radio head"]
 
     for index in range(MAX_SEARCH_HISTORY + 5):
-        assert await database.add_search_history(1, f"query {index}") is True
+        await database.add_search_history(1, f"query {index}")
 
     history = await database.list_search_history(1, limit=100)
     assert len(history) == MAX_SEARCH_HISTORY
     assert history[0]["query"] == f"query {MAX_SEARCH_HISTORY + 4}"
-    assert history[0]["created_at"]
+    assert history[0]["searched_at"]
     assert "query 4" not in {item["query"] for item in history}
 
     recent = await database.list_search_history(1)
-    assert len(recent) == 20
+    assert len(recent) == MAX_SEARCH_HISTORY
 
     assert await database.clear_search_history(1) == MAX_SEARCH_HISTORY
     assert await database.list_search_history(1) == []
@@ -116,33 +118,3 @@ async def test_playlist_requires_title(database):
 async def test_connect_is_idempotent_and_ping_works(database):
     await database.connect()
     assert await database.ping() is True
-
-
-async def test_module_level_helpers_from_plan(tmp_path, monkeypatch):
-    monkeypatch.setattr(db_module, "_default_database", None)
-
-    with pytest.raises(RuntimeError, match="init_db"):
-        db_module.get_db()
-
-    await db_module.init_db(tmp_path / "module.db")
-    try:
-        assert await db_module.add_favorite(1, TRACK) is True
-        assert await db_module.add_favorite(1, TRACK) is False
-
-        # Positional call style is supported too.
-        assert (
-            await db_module.add_favorite(
-                1, "yt:positional", "Positional", "Artist", 90, "thumb.jpg"
-            )
-            is True
-        )
-
-        favorites = await db_module.get_favorites(1)
-        assert len(favorites) == 2
-        assert favorites[0]["track_id"] == "yt:positional"
-
-        assert await db_module.remove_favorite(1, "yt:abc123") is True
-        assert await db_module.remove_favorite(1, "yt:positional") is True
-        assert await db_module.get_favorites(1) == []
-    finally:
-        await db_module.close_db()

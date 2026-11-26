@@ -8,6 +8,7 @@ data/
 *.db-wal
 *.db-shm
 watchtower-docker/
+graphify-out/
 
 # Local serveo tunnel helper (machine-specific one-liner).
 start-server

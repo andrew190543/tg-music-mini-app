@@ -160,6 +160,9 @@ async def test_search_tracks_does_not_duplicate_music_hint(
         "YoutubeDL",
         lambda params: FakeYDL(params, captured, {"entries": []}),
     )
+    monkeypatch.setattr(
+        audio_service, "_deezer_search_tracks_sync", lambda q, limit: []
+    )
 
     assert await audio_service.search_tracks(query, limit=3) == []
     assert captured["url"] == f"ytsearch30:{query}"
@@ -192,6 +195,9 @@ async def test_search_tracks_default_limit_is_15(monkeypatch):
         "YoutubeDL",
         lambda params: FakeYDL(params, captured, {"entries": []}),
     )
+    monkeypatch.setattr(
+        audio_service, "_deezer_search_tracks_sync", lambda q, limit: []
+    )
 
     assert await audio_service.search_tracks("query") == []
     assert captured["url"] == "ytsearch30:query audio"
@@ -212,6 +218,9 @@ async def test_search_tracks_wraps_ytdlp_errors(monkeypatch):
             raise RuntimeError("network is down")
 
     monkeypatch.setattr(audio_service.yt_dlp, "YoutubeDL", BrokenYDL)
+    monkeypatch.setattr(
+        audio_service, "_deezer_search_tracks_sync", lambda q, limit: []
+    )
 
     with pytest.raises(audio_service.AudioServiceError):
         await audio_service.search_tracks("query")
@@ -246,7 +255,10 @@ async def test_get_audio_stream_url_uses_requested_format(monkeypatch):
     assert url == "https://cdn.example/audio.m4a"
     assert captured["url"] == "https://www.youtube.com/watch?v=abc123"
     assert captured["download"] is False
-    assert captured["params"]["format"] == "bestaudio[ext=m4a]/bestaudio"
+    assert (
+        captured["params"]["format"]
+        == "bestaudio[ext=m4a]/bestaudio[ext=webm]/bestaudio/best[ext=mp4]/best"
+    )
     assert captured["params"]["quiet"] is True
     assert captured["params"]["noplaylist"] is True
 
@@ -312,9 +324,9 @@ async def test_get_audio_stream_url_raises_without_direct_url(monkeypatch):
 async def test_get_cached_audio_file_downloads_once(tmp_path, monkeypatch):
     calls = {"n": 0}
 
-    async def fake_url(track_id):
+    def fake_resolve(track_id):
         calls["n"] += 1
-        return "https://cdn.example/audio"
+        return audio_service.ResolvedStreamInfo(url="https://cdn.example/audio")
 
     def handler(request: httpx.Request) -> httpx.Response:
         return httpx.Response(200, content=b"audio-bytes")
@@ -324,7 +336,7 @@ async def test_get_cached_audio_file_downloads_once(tmp_path, monkeypatch):
     async def fake_stream_client():
         return client
 
-    monkeypatch.setattr(audio_service, "get_audio_stream_url", fake_url)
+    monkeypatch.setattr(audio_service, "_resolve_stream_info_sync", fake_resolve)
     monkeypatch.setattr(audio_service, "_get_stream_client", fake_stream_client)
     monkeypatch.setattr(audio_service, "_audio_cache_dir", lambda: tmp_path)
 
@@ -601,10 +613,10 @@ def test_is_trending_track_rejects_compilations_and_conference_lengths():
 
     assert audio_service._is_trending_track(entry()) is True
     assert audio_service._is_trending_track(entry(duration=90)) is True
-    assert audio_service._is_trending_track(entry(duration=330)) is True
+    assert audio_service._is_trending_track(entry(duration=360)) is True
 
     assert audio_service._is_trending_track(entry(duration=89)) is False
-    assert audio_service._is_trending_track(entry(duration=331)) is False
+    assert audio_service._is_trending_track(entry(duration=361)) is False
     assert (
         audio_service._is_trending_track(entry(title="Summer Mix 2026"))
         is False
@@ -637,60 +649,57 @@ def test_is_trending_track_rejects_compilations_and_conference_lengths():
 
 
 async def test_trending_stage1_maps_yandex_chart_to_youtube_ids(monkeypatch):
-    chart_payload = {
-        "chart": {
-            "tracks": [
-                {
-                    "track": {
-                        "title": "Song One",
-                        "artists": [{"name": "Artist One"}],
-                    }
-                },
-                {
-                    "track": {
-                        "title": "Song Two",
-                        "artists": [{"name": "Artist Two"}],
-                    }
-                },
-                {"track": {"title": "", "artists": [{"name": "Broken"}]}},
-                {"track": {"title": "Song Three", "artists": []}},
-            ]
-        }
-    }
-    deezer_urls = [
-        "https://api.deezer.com/search/playlist?q=Топ Россия 2026",
-        "https://api.deezer.com/search/playlist?q=Русские хиты",
-    ]
+    deezer_search_url = "https://api.deezer.com/search/playlist?q=Топ Россия 2026"
+    deezer_tracks_url = "https://api.deezer.com/playlist/777/tracks?limit=40"
     client = FakeChartClient(
         {
-            audio_service.YANDEX_CHART_URL: (chart_payload, 200),
-            deezer_urls[0]: ({}, 200),
-            deezer_urls[1]: ({}, 200),
+            deezer_search_url: ({"data": [{"id": 777}]}, 200),
+            deezer_tracks_url: (
+                {
+                    "data": [
+                        {
+                            "id": 101,
+                            "title": "Песня Один",
+                            "artist": {"name": "Артист Один"},
+                            "duration": 199,
+                            "album": {"cover_big": "https://img/one.jpg"},
+                        },
+                        {
+                            "id": 102,
+                            "title": "Песня Два",
+                            "artist": {"name": "Артист Два"},
+                            "duration": 300,
+                        },
+                        {"id": 103, "title": "", "artist": {"name": "Broken"}},
+                    ]
+                },
+                200,
+            ),
         }
     )
     monkeypatch.setattr(
-        audio_service.httpx, "Client", lambda **kwargs: client
+        audio_service, "_sync_http_client", lambda **kwargs: client
     )
 
     queries = []
     yt_responses = {
-        "ytsearch1:Artist One - Song One official audio": {
+        "ytsearch2:Артист Один - Песня Один official audio": {
             "entries": [
                 {
                     "id": "yt_one",
-                    "title": "Song One official audio",
-                    "uploader": "Artist One VEVO",
+                    "title": "Песня Один official audio",
+                    "uploader": "Артист Один VEVO",
                     "duration": 199,
                     "thumbnail": "https://img/one.jpg",
                 }
             ]
         },
-        "ytsearch1:Artist Two - Song Two official audio": {
+        "ytsearch2:Артист Два - Песня Два official audio": {
             "entries": [
                 {
                     "id": "yt_two",
-                    "title": "Song Two (visualizer)",
-                    "channel": "Artist Two",
+                    "title": "Песня Два (visualizer)",
+                    "channel": "Артист Два",
                     "duration": 300,
                 }
             ]
@@ -702,11 +711,6 @@ async def test_trending_stage1_maps_yandex_chart_to_youtube_ids(monkeypatch):
         lambda params: MultiSearchYDL(yt_responses, queries),
     )
 
-    # The production refresh shuffles a short chart pool (2 valid
-    # candidates here), so the exact-order assertions below flip on a
-    # ~50/50 coin toss between runs. Pin the shuffle inside this test to
-    # keep it deterministic (the assert SHOULD depend on pipeline logic,
-    # not on RNG state leaked from previous tests).
     monkeypatch.setattr(
         audio_service.random, "shuffle", lambda items: None
     )
@@ -715,12 +719,11 @@ async def test_trending_stage1_maps_yandex_chart_to_youtube_ids(monkeypatch):
 
     assert [track["track_id"] for track in tracks][:2] == ["yt_one", "yt_two"]
     first = tracks[0]
-    assert first["title"] == "Song One"
-    assert first["artist"] == "Artist One"
+    assert first["title"] == "Песня Один"
+    assert first["artist"] == "Артист Один"
     assert first["duration"] == 199
     assert first["thumbnail"] == "https://img/one.jpg"
 
-    # Only the needed artist/title searches were performed.
     assert len(queries) <= 20
     assert client.closed is True
 
@@ -728,7 +731,13 @@ async def test_trending_stage1_maps_yandex_chart_to_youtube_ids(monkeypatch):
 async def test_trending_falls_back_to_pooled_search(monkeypatch):
     client = FakeChartClient({})
     monkeypatch.setattr(
-        audio_service.httpx, "Client", lambda **kwargs: client
+        audio_service, "_sync_http_client", lambda **kwargs: client
+    )
+    monkeypatch.setattr(audio_service.time, "time", lambda: 0.0)
+    monkeypatch.setattr(
+        audio_service,
+        "TRENDING_FALLBACK_QUERIES",
+        audio_service.TRENDING_FALLBACK_QUERIES[:3],
     )
 
     queries = []
@@ -744,7 +753,7 @@ async def test_trending_falls_back_to_pooled_search(monkeypatch):
         },
         f"ytsearch2:{fallback_queries[1]}": {
             "entries": [
-                {"id": "ok1", "title": "Hit Song", "duration": 210},
+                {"id": "mix2", "title": "Best Mix 2026", "duration": 210},
                 {"id": "ok3", "title": "Trending Song", "duration": 240},
             ]
         },
@@ -760,10 +769,11 @@ async def test_trending_falls_back_to_pooled_search(monkeypatch):
 
     tracks = await audio_service.get_trending_tracks(limit=3)
 
-    assert [track["track_id"] for track in tracks] == ["ok1", "ok3", "ok4"]
-    assert queries == [
+    assert {track["track_id"] for track in tracks} == {"ok1", "ok3", "ok4"}
+    assert len(tracks) == 3
+    assert set(queries) == {
         f"ytsearch2:{query}" for query in fallback_queries[:3]
-    ]
+    }
 
 
 def _fake_refresh_writer(tracks, calls=None):

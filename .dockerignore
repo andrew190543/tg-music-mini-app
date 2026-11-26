@@ -15,6 +15,7 @@ data/
 *.db-wal
 *.db-shm
 watchtower-docker/
+graphify-out/
 start-server
 
 tests/

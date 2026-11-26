@@ -3,19 +3,42 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
-  <meta name="theme-color" content="#0d0f14">
+  <meta name="theme-color" content="#0b0d13">
   <title>Музыка</title>
-  <link rel="stylesheet" href="./style.css">
+  <link rel="icon" href="/favicon.ico" type="image/svg+xml">
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link
+    href="https://fonts.googleapis.com/css2?family=Onest:wght@400;500;600;700;800&display=swap"
+    rel="stylesheet"
+  >
+  <link rel="stylesheet" href="./style.css?v=7">
   <script src="https://telegram.org/js/telegram-web-app.js"></script>
   <script src="https://unpkg.com/lucide@0.468.0/dist/umd/lucide.min.js" defer></script>
-  <script src="./app.js" defer></script>
+  <script src="./app.js?v=7" defer></script>
 </head>
 <body>
   <div class="app-shell">
+    <div class="ambient-canvas" aria-hidden="true"></div>
+
     <header class="topbar">
       <div class="topbar__inner">
+        <div class="brand-strip">
+          <div class="brand-strip__left">
+            <span class="brand-badge" aria-hidden="true">
+              <span class="eq-bars eq-bars--brand">
+                <span></span><span></span><span></span>
+              </span>
+            </span>
+            <span class="brand-strip__title">Музыка</span>
+          </div>
+          <span class="brand-strip__pill" id="brand-status">Студия звука</span>
+        </div>
+
         <label class="search-field" for="search-input">
-          <i class="search-field__icon" data-lucide="search" aria-hidden="true"></i>
+          <span class="search-field__icon" aria-hidden="true">
+            <i data-lucide="search"></i>
+          </span>
           <input
             id="search-input"
             class="search-field__input"
@@ -39,7 +62,7 @@
 
         <div class="search-history" id="search-history" hidden>
           <div class="search-history__row">
-            <span class="search-history__label">Последние запросы</span>
+            <span class="search-history__label">Недавние запросы</span>
             <button
               class="search-history__clear"
               id="search-history-clear"
@@ -51,7 +74,7 @@
           <div class="search-history__chips" id="search-history-chips"></div>
         </div>
 
-        <nav class="tabs" role="tablist" aria-label="Разделы">
+        <nav class="tabs tabs--primary" role="tablist" aria-label="Разделы">
           <button
             class="tab is-active"
             id="tab-search"
@@ -74,7 +97,7 @@
             data-tab="wave"
           >
             <i data-lucide="audio-waveform" aria-hidden="true"></i>
-            <span>Моя волна</span>
+            <span>Волна</span>
           </button>
           <button
             class="tab"
@@ -86,7 +109,7 @@
             data-tab="library"
           >
             <i data-lucide="library" aria-hidden="true"></i>
-            <span>Моя музыка</span>
+            <span>Коллекция</span>
           </button>
         </nav>
       </div>
@@ -101,11 +124,25 @@
           aria-labelledby="tab-search"
           data-panel="search"
         >
-          <div class="section-heading">
-            <div>
-              <p class="section-heading__eyebrow">Каталог</p>
-              <h2 class="section-heading__title" id="search-title">Популярное</h2>
+          <div class="hero-card" id="catalog-hero">
+            <div class="hero-card__glow" aria-hidden="true"></div>
+            <div class="hero-card__content">
+              <span class="hero-card__tag">Чарт дня</span>
+              <h1 class="hero-card__title">Громкие новинки и главные хиты</h1>
+              <p class="hero-card__subtitle">Мгновенный стрим без рекламы и фоновое воспроизведение</p>
             </div>
+            <button
+              class="hero-card__play"
+              id="hero-play-btn"
+              type="button"
+              aria-label="Запустить популярное"
+            >
+              <i data-lucide="play" aria-hidden="true"></i>
+            </button>
+          </div>
+
+          <div class="section-heading">
+            <h2 class="section-heading__title" id="search-title">Популярное</h2>
             <span class="section-heading__meta" id="search-count" aria-live="polite">
               Загрузка…
             </span>
@@ -141,67 +178,75 @@
           hidden
         >
           <div class="section-heading">
-            <div>
-              <p class="section-heading__eyebrow">Персональная подборка</p>
-              <h2 class="section-heading__title">Моя волна</h2>
-            </div>
+            <h2 class="section-heading__title">Моя волна</h2>
             <span class="section-heading__meta" id="wave-count" aria-live="polite">
               Готова к запуску
             </span>
           </div>
 
-          <div class="tabs wave-modes" role="tablist" aria-label="Режим волны">
-            <button
-              class="tab is-active"
-              type="button"
-              role="tab"
-              aria-selected="true"
-              data-wave-mode="mood"
-            >
-              <i data-lucide="smile" aria-hidden="true"></i>
-              <span>По настроению</span>
-            </button>
-            <button
-              class="tab"
-              type="button"
-              role="tab"
-              aria-selected="false"
-              data-wave-mode="personal"
-            >
-              <i data-lucide="heart-handshake" aria-hidden="true"></i>
-              <span>По моим трекам</span>
-            </button>
-          </div>
+          <div class="wave-stage" data-vibe="calm">
+            <div class="wave-stage__aura" aria-hidden="true"></div>
 
-          <div class="wave-mode-block" id="wave-mode-mood">
-            <p class="wave-note">
-              Выберите настроение и нажмите «Запустить волну».
-            </p>
-            <div class="wave-chips" id="wave-mood-chips"></div>
-            <button
-              class="button wave-start"
-              id="wave-start-mood"
-              type="button"
-            >
-              <i data-lucide="audio-waveform" aria-hidden="true"></i>
-              <span>Запустить волну</span>
-            </button>
-          </div>
+            <div class="wave-orb" aria-hidden="true">
+              <span class="wave-orb__ring wave-orb__ring--outer"></span>
+              <span class="wave-orb__ring wave-orb__ring--inner"></span>
+              <span class="wave-orb__core">
+                <i data-lucide="audio-waveform"></i>
+              </span>
+            </div>
 
-          <div class="wave-mode-block" id="wave-mode-personal" hidden>
-            <p class="wave-note">
-              Волна на основе вашего избранного: любимые артисты
-              и похожие релизы. Пусто в библиотеке — подберём
-              «Популярное».
-            </p>
-            <button
-              class="button wave-start"
-              id="wave-start-personal"
-              type="button"
-            >
-              <i data-lucide="sparkles" aria-hidden="true"></i>
-              <span>Собрать волну</span>
-            </button>
+            <div class="tabs wave-modes" role="tablist" aria-label="Режим волны">
+              <button
+                class="tab is-active"
+                type="button"
+                role="tab"
+                aria-selected="true"
+                data-wave-mode="mood"
+              >
+                <i data-lucide="sparkles" aria-hidden="true"></i>
+                <span>По настроению</span>
+              </button>
+              <button
+                class="tab"
+                type="button"
+                role="tab"
+                aria-selected="false"
+                data-wave-mode="personal"
+              >
+                <i data-lucide="heart-handshake" aria-hidden="true"></i>
+                <span>По моим трекам</span>
+              </button>
+            </div>
+
+            <div class="wave-mode-block" id="wave-mode-mood">
+              <p class="wave-note">
+                Выберите вайб — соберём бесконечную ленту под ваше настроение.
+              </p>
+              <div class="wave-chips" id="wave-mood-chips"></div>
+              <button
+                class="button wave-start"
+                id="wave-start-mood"
+                type="button"
+              >
+                <i data-lucide="audio-waveform" aria-hidden="true"></i>
+                <span>Запустить волну</span>
+              </button>
+            </div>
+
+            <div class="wave-mode-block" id="wave-mode-personal" hidden>
+              <p class="wave-note">
+                Персональный микс на основе вашего избранного: любимые артисты
+                и похожие релизы. Если в библиотеке пусто — подхватим хиты.
+              </p>
+              <button
+                class="button wave-start"
+                id="wave-start-personal"
+                type="button"
+              >
+                <i data-lucide="sparkles" aria-hidden="true"></i>
+                <span>Собрать волну</span>
+              </button>
+            </div>
           </div>
 
           <div class="track-list" id="wave-list"></div>
@@ -212,8 +257,7 @@
             </span>
             <h3 id="wave-empty-title">Волна не собрана</h3>
             <p id="wave-empty-text">
-              Выберите настроение или включите
-              «По моим трекам» — и запустите волну.
+              Выберите настроение или включите «По моим трекам» — и запустите волну.
             </p>
           </div>
         </section>
@@ -227,10 +271,7 @@
           hidden
         >
           <div class="section-heading">
-            <div>
-              <p class="section-heading__eyebrow">Коллекция</p>
-              <h2 class="section-heading__title">Моя музыка</h2>
-            </div>
+            <h2 class="section-heading__title">Моя музыка</h2>
             <span class="section-heading__meta" id="library-count" aria-live="polite">0 треков</span>
           </div>
 
@@ -260,21 +301,21 @@
           <div id="library-view-favorites">
             <div class="track-list" id="library-list" aria-busy="true"></div>
 
-            <div class="empty-state empty-state--large" id="library-empty">
+            <div class="empty-state empty-state--card" id="library-empty">
               <span class="empty-state__icon" aria-hidden="true">
                 <i data-lucide="heart"></i>
               </span>
               <h3>Пока пусто</h3>
               <p>
-                Нажимайте на сердечко в результатах поиска —
-                любимые треки появятся здесь.
+                Нажимайте на сердечко в поиске или плеере — любимые треки появятся здесь.
               </p>
               <button
-                class="button button--ghost"
+                class="button"
                 type="button"
                 data-tab-target="search"
               >
-                Найти музыку
+                <i data-lucide="compass" aria-hidden="true"></i>
+                <span>Найти музыку</span>
               </button>
             </div>
           </div>
@@ -285,7 +326,7 @@
                 0 плейлистов
               </span>
               <button
-                class="button button--ghost button--compact"
+                class="button button--compact"
                 id="create-playlist"
                 type="button"
               >
@@ -296,14 +337,13 @@
 
             <div class="playlists-list" id="playlists-list" aria-busy="true"></div>
 
-            <div class="empty-state" id="playlists-empty" hidden>
+            <div class="empty-state empty-state--card" id="playlists-empty" hidden>
               <span class="empty-state__icon" aria-hidden="true">
                 <i data-lucide="list-music"></i>
               </span>
               <h3>Плейлистов пока нет</h3>
               <p>
-                Соберите свои треки в подборки — они сохранятся
-                в вашей библиотеке.
+                Соберите свои треки в подборки — они сохранятся в вашей библиотеке.
               </p>
             </div>
           </div>
@@ -311,7 +351,7 @@
           <div id="library-view-playlist-tracks" hidden>
             <div class="playlist-tracks-header">
               <button
-                class="icon-button icon-button--ghost"
+                class="icon-button icon-button--soft"
                 id="playlist-back"
                 type="button"
                 aria-label="К списку плейлистов"
@@ -319,11 +359,10 @@
                 <i data-lucide="arrow-left" aria-hidden="true"></i>
               </button>
               <div class="playlist-tracks-header__text">
-                <p class="section-heading__eyebrow">Плейлист</p>
                 <h2 class="section-heading__title" id="playlist-tracks-title">…</h2>
               </div>
               <button
-                class="icon-button"
+                class="icon-button playlist-tracks-header__play"
                 id="playlist-play"
                 type="button"
                 aria-label="Воспроизвести плейлист"
@@ -334,14 +373,13 @@
 
             <div class="track-list" id="playlist-tracks-list"></div>
 
-            <div class="empty-state" id="playlist-tracks-empty" hidden>
+            <div class="empty-state empty-state--card" id="playlist-tracks-empty" hidden>
               <span class="empty-state__icon" aria-hidden="true">
                 <i data-lucide="music"></i>
               </span>
               <h3>Пустой плейлист</h3>
               <p>
-                Добавьте треки кнопкой «＋» в списке поиска
-                или в полноэкранном плеере.
+                Добавьте треки кнопкой добавления в списке или в полноэкранном плеере.
               </p>
             </div>
           </div>
@@ -351,48 +389,63 @@
 
     <div class="player-dock" id="player-bar" hidden>
       <div class="player-dock__inner">
-        <div class="mini-player" id="mini-player">
-          <button
-            class="mini-player__open"
-            id="expand-player"
-            type="button"
-            aria-label="Открыть полноэкранный плеер"
-          >
-            <span class="cover cover--player mini-player__cover" aria-hidden="true">
-              <i data-lucide="disc-3"></i>
+        <div class="mini-player-stage" id="mini-player-stage">
+          <div class="mini-player-hints" aria-hidden="true">
+            <span class="mini-player-hint mini-player-hint--collect">
+              <i data-lucide="heart"></i>
+              <span>В коллекцию</span>
             </span>
-            <span class="mini-player__text">
-              <span class="marquee">
-                <span class="marquee__track">
-                  <span class="marquee__text"></span>
-                  <span class="marquee__text" aria-hidden="true"></span>
-                </span>
-              </span>
-              <span class="mini-player__artist"></span>
-            </span>
-          </button>
-
-          <div class="mini-player__controls">
-            <button
-              class="icon-button"
-              id="mini-play"
-              type="button"
-              aria-label="Воспроизвести"
-            >
-              <i data-lucide="play"></i>
-            </button>
-            <button
-              class="icon-button"
-              id="mini-next"
-              type="button"
-              aria-label="Следующий трек"
-            >
+            <span class="mini-player-hint mini-player-hint--skip">
+              <span>Следующий</span>
               <i data-lucide="skip-forward"></i>
-            </button>
+            </span>
           </div>
 
-          <div class="mini-player__progress" aria-hidden="true">
-            <span></span>
+          <div class="mini-player" id="mini-player">
+            <div class="mini-player__progress" aria-hidden="true">
+              <span></span>
+            </div>
+
+            <button
+              class="mini-player__open"
+              id="expand-player"
+              type="button"
+              aria-label="Открыть полноэкранный плеер"
+            >
+              <span class="cover cover--player mini-player__cover" aria-hidden="true">
+                <i data-lucide="disc-3"></i>
+              </span>
+              <span class="mini-player__text">
+                <span class="marquee">
+                  <span class="marquee__track">
+                    <span class="marquee__text"></span>
+                    <span class="marquee__text" aria-hidden="true"></span>
+                  </span>
+                </span>
+                <span class="mini-player__artist"></span>
+              </span>
+            </button>
+
+            <div class="mini-player__controls">
+              <button
+                class="icon-button mini-player__btn mini-player__btn--play"
+                id="mini-play"
+                type="button"
+                aria-label="Воспроизвести"
+              >
+                <i data-lucide="play"></i>
+              </button>
+              <button
+                class="icon-button mini-player__btn"
+                id="mini-next"
+                type="button"
+                aria-label="Следующий трек"
+              >
+                <i data-lucide="skip-forward"></i>
+              </button>
+            </div>
+
+            <span class="mini-player__toast" id="mini-toast" hidden></span>
           </div>
         </div>
       </div>
@@ -406,10 +459,15 @@
       aria-label="Полноэкранный плеер"
       aria-hidden="true"
     >
+      <div class="full-player__backdrop" id="player-backdrop" aria-hidden="true"></div>
+      <div class="full-player__scrim" aria-hidden="true"></div>
+
       <div class="full-player__inner">
+        <div class="full-player__grabber" aria-hidden="true"><span></span></div>
+
         <header class="full-player__header">
           <button
-            class="icon-button icon-button--ghost"
+            class="icon-button icon-button--soft"
             id="collapse-player"
             type="button"
             aria-label="Свернуть плеер"
@@ -417,9 +475,18 @@
             <i data-lucide="chevron-down"></i>
           </button>
 
+          <div class="full-player__status">
+            <span class="eq-bars eq-bars--header" aria-hidden="true">
+              <span></span><span></span><span></span>
+            </span>
+            <span class="full-player__eyebrow" id="player-eyebrow">
+              Сейчас играет
+            </span>
+          </div>
+
           <div class="full-player__actions">
             <button
-              class="icon-button icon-button--ghost"
+              class="icon-button icon-button--soft"
               id="full-add-playlist"
               type="button"
               aria-label="Добавить в плейлист"
@@ -428,7 +495,7 @@
             </button>
 
             <button
-              class="icon-button icon-button--ghost"
+              class="icon-button icon-button--soft"
               id="full-like"
               type="button"
               aria-label="Добавить в избранное"
@@ -439,16 +506,13 @@
           </div>
         </header>
 
-        <div class="full-player__art">
+        <div class="full-player__art" id="player-art-stage">
           <div class="player-cover" id="player-cover" aria-hidden="true">
             <i data-lucide="disc-3"></i>
           </div>
         </div>
 
         <div class="full-player__meta">
-          <span class="full-player__eyebrow" id="player-eyebrow">
-            Сейчас играет
-          </span>
           <h2 class="full-player__title" id="player-title">
             <span class="marquee full-player__marquee">
               <span class="marquee__track">
@@ -489,7 +553,7 @@
             <i data-lucide="shuffle"></i>
           </button>
           <button
-            class="icon-button icon-button--soft"
+            class="icon-button icon-button--soft transport__skip"
             id="prev-btn"
             type="button"
             aria-label="Предыдущий трек"
@@ -505,7 +569,7 @@
             <i data-lucide="play"></i>
           </button>
           <button
-            class="icon-button icon-button--soft"
+            class="icon-button icon-button--soft transport__skip"
             id="next-btn"
             type="button"
             aria-label="Следующий трек"
@@ -541,12 +605,12 @@
             type="range"
             min="0"
             max="100"
-            value="80"
+            value="50"
             step="1"
             aria-label="Громкость"
-            style="--value: 80%"
+            style="--value: 50%"
           >
-          <span class="volume__value" id="volume-value">80%</span>
+          <span class="volume__value" id="volume-value">50%</span>
         </div>
       </div>
     </section>
@@ -561,6 +625,7 @@
     >
       <div class="playlist-menu__backdrop" data-close-playlist-menu></div>
       <div class="playlist-menu__sheet">
+        <div class="sheet-grabber" aria-hidden="true"><span></span></div>
         <header class="playlist-menu__header">
           <span>Добавить в плейлист</span>
           <button
@@ -582,6 +647,58 @@
           <span>Новый плейлист</span>
         </button>
       </div>
+    </section>
+
+    <section
+      class="playlist-menu playlist-create-modal"
+      id="playlist-create-modal"
+      role="dialog"
+      aria-modal="true"
+      aria-label="Создать плейлист"
+      hidden
+    >
+      <div class="playlist-menu__backdrop" data-close-playlist-create></div>
+      <form class="playlist-menu__sheet playlist-create-form" id="playlist-create-form">
+        <div class="sheet-grabber" aria-hidden="true"><span></span></div>
+        <header class="playlist-menu__header">
+          <span>Новый плейлист</span>
+          <button
+            class="icon-button icon-button--ghost"
+            id="playlist-create-cancel"
+            type="button"
+            aria-label="Закрыть"
+          >
+            <i data-lucide="x" aria-hidden="true"></i>
+          </button>
+        </header>
+        <label class="playlist-create-field" for="playlist-create-input">
+          <input
+            id="playlist-create-input"
+            class="playlist-create-field__input"
+            type="text"
+            maxlength="100"
+            autocomplete="off"
+            placeholder="Например, Ночная дорога"
+            aria-label="Название плейлиста"
+          >
+        </label>
+        <div class="playlist-create-actions">
+          <button
+            class="button button--ghost"
+            id="playlist-create-dismiss"
+            type="button"
+          >
+            Отмена
+          </button>
+          <button
+            class="button"
+            id="playlist-create-submit"
+            type="submit"
+          >
+            Создать
+          </button>
+        </div>
+      </form>
     </section>
   </div>
 </body>

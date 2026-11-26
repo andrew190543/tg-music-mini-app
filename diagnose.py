@@ -24,7 +24,7 @@ from dotenv import dotenv_values
 
 PROJECT_DIR = Path(__file__).resolve().parent
 ENV_PATH = PROJECT_DIR / ".env"
-DEFAULT_PORT = 8000
+DEFAULT_PORT = 8080
 
 LOCAL_TIMEOUT = 5.0
 TUNNEL_TIMEOUT = 15.0
