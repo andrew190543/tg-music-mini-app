@@ -16,6 +16,7 @@ _ENV_FILE_KEYS = frozenset(dotenv_values(ENV_PATH))
 
 DEFAULT_DB_PATH = "data/music.db"
 DEFAULT_PORT = 8080
+_DISABLED_PROXY_VALUES = frozenset({"none", "off", "direct", "false", "0"})
 
 
 def _reread_env_value(key: str, default: str = "") -> str:
@@ -42,6 +43,7 @@ class Settings:
     db_path: Path
     log_level: str
     proxy_url: str = ""
+    bot_proxy_url: str = ""
 
     @property
     def bot_enabled(self) -> bool:
@@ -74,11 +76,31 @@ def get_proxy_url() -> str:
     return ""
 
 
+def get_bot_proxy_url() -> str:
+    """Return the normalized proxy URL for Telegram Bot API requests."""
+    for key in (
+        "BOT_PROXY",
+        "TELEGRAM_PROXY",
+        "PROXY_URL",
+        "HTTPS_PROXY",
+        "HTTP_PROXY",
+        "YTDLP_PROXY",
+    ):
+        val = _reread_env_value(key).strip().strip("\"'")
+        if not val:
+            continue
+        if val.lower() in _DISABLED_PROXY_VALUES:
+            return ""
+        return val if "://" in val else f"http://{val}"
+    return ""
+
+
 def load_settings() -> Settings:
     """Read settings from the environment, applying safe defaults."""
     bot_token = get_bot_token()
     webapp_url = get_webapp_url()
     proxy_url = get_proxy_url()
+    bot_proxy_url = get_bot_proxy_url()
 
     if proxy_url and not os.environ.get("YTDLP_PROXY"):
         os.environ["YTDLP_PROXY"] = proxy_url
@@ -111,4 +133,5 @@ def load_settings() -> Settings:
         db_path=db_path,
         log_level=log_level,
         proxy_url=proxy_url,
+        bot_proxy_url=bot_proxy_url,
     )

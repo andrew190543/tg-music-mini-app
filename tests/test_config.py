@@ -154,3 +154,31 @@ def test_auth_mode_falls_back_to_auto(tmp_path, monkeypatch):
 
     env_path.write_text("AUTH_MODE=bogus\n", encoding="utf-8")
     assert config.get_auth_mode() == "auto"
+
+
+def test_get_bot_proxy_url_falls_back_to_ytdlp_and_allows_override(
+    tmp_path, monkeypatch
+):
+    env_path = tmp_path / "custom.env"
+    monkeypatch.setattr(config, "ENV_PATH", env_path)
+    for key in (
+        "BOT_PROXY",
+        "TELEGRAM_PROXY",
+        "PROXY_URL",
+        "HTTPS_PROXY",
+        "HTTP_PROXY",
+        "YTDLP_PROXY",
+    ):
+        monkeypatch.delenv(key, raising=False)
+
+    env_path.write_text("YTDLP_PROXY=127.0.0.1:10809\n", encoding="utf-8")
+    assert config.get_bot_proxy_url() == "http://127.0.0.1:10809"
+
+    env_path.write_text(
+        "YTDLP_PROXY=http://127.0.0.1:10809\nBOT_PROXY=none\n", encoding="utf-8"
+    )
+    assert config.get_bot_proxy_url() == ""
+
+    env_path.write_text("BOT_PROXY=http://127.0.0.1:20171\n", encoding="utf-8")
+    settings = load_settings()
+    assert settings.bot_proxy_url == "http://127.0.0.1:20171"

@@ -1,9 +1,11 @@
 from types import SimpleNamespace
 
 import pytest
+from aiogram.client.session.aiohttp import AiohttpSession
 from aiogram.enums import ParseMode
 from aiogram.types import MenuButtonWebApp
 
+import main
 from bot.handlers import (
     build_menu_button,
     build_player_keyboard,
@@ -200,3 +202,23 @@ async def test_welcome_message_explains_missing_webapp_url():
     text, kwargs = message.answer_args
     assert "WEBAPP_URL" in text
     assert kwargs["reply_markup"] is None
+
+
+@pytest.mark.asyncio
+async def test_create_bot_configures_http_proxy_session():
+    bot = main.create_bot("123456:test-token", proxy_url="http://127.0.0.1:10809")
+    try:
+        assert isinstance(bot.session, main._HttpProxyAiohttpSession)
+        client_session = await bot.session.create_session()
+        assert client_session._default_proxy == "http://127.0.0.1:10809"
+    finally:
+        await bot.session.close()
+
+
+@pytest.mark.asyncio
+async def test_create_bot_skips_proxy_when_disabled():
+    bot = main.create_bot("123456:test-token", proxy_url="none")
+    try:
+        assert type(bot.session) is AiohttpSession
+    finally:
+        await bot.session.close()

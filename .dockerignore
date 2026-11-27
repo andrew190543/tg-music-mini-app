@@ -5,11 +5,14 @@
 __pycache__/
 *.py[cod]
 .pytest_cache/
+.coverage
+htmlcov/
 
 .env
 .env.*
 !.env.example
 
+# Runtime data and local-only utilities must not enter the build context.
 data/
 *.db
 *.db-wal

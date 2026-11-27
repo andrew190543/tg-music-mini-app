@@ -7,11 +7,14 @@ import contextlib
 import logging
 import os
 from contextlib import asynccontextmanager
-from typing import AsyncIterator
+from typing import Any, AsyncIterator
+from urllib.parse import urlparse
 
 import uvicorn
+from aiohttp import ClientSession
 from aiogram import Bot, Dispatcher
 from aiogram.client.default import DefaultBotProperties
+from aiogram.client.session.aiohttp import AiohttpSession
 from aiogram.enums import ParseMode
 from fastapi import FastAPI
 
@@ -19,7 +22,7 @@ from backend.api import create_app
 from backend.audio_service import close_stream_client, get_trending_tracks
 from backend.db import Database
 from bot.handlers import build_router, configure_menu_button
-from config import Settings, get_webapp_url, load_settings
+from config import Settings, get_bot_proxy_url, get_webapp_url, load_settings
 
 logger = logging.getLogger(__name__)
 
@@ -29,12 +32,63 @@ POLLING_BACKOFF_MAX_SECONDS = 60.0
 MENU_SYNC_INTERVAL_SECONDS = 30.0
 
 
-def create_bot(token: str) -> Bot:
-    """Create an aiogram Bot instance with HTML parse mode."""
-    return Bot(
-        token=token,
-        default=DefaultBotProperties(parse_mode=ParseMode.HTML),
-    )
+_DISABLED_PROXY_VALUES = frozenset({"none", "off", "direct", "false", "0"})
+
+
+class _HttpProxyAiohttpSession(AiohttpSession):
+    """AiohttpSession routing Bot API traffic via an HTTP proxy without aiohttp-socks."""
+
+    def __init__(self, http_proxy: str, **kwargs: Any) -> None:
+        super().__init__(**kwargs)
+        self._http_proxy = http_proxy
+
+    async def create_session(self) -> ClientSession:
+        session = await super().create_session()
+        if session._default_proxy != self._http_proxy:
+            session._default_proxy = self._http_proxy
+        return session
+
+
+def _mask_proxy_url(proxy_url: str) -> str:
+    """Strip embedded credentials before logging a proxy URL."""
+    parsed = urlparse(proxy_url)
+    host = parsed.hostname or ""
+    if parsed.port:
+        host = f"{host}:{parsed.port}"
+    return f"{parsed.scheme}://{host}" if parsed.scheme and host else proxy_url
+
+
+def _build_bot_session(proxy_url: str | None) -> AiohttpSession | None:
+    """Create an aiogram session configured for ``proxy_url`` when provided."""
+    normalized = (proxy_url or "").strip().strip("\"'")
+    if not normalized or normalized.lower() in _DISABLED_PROXY_VALUES:
+        return None
+    if "://" not in normalized:
+        normalized = f"http://{normalized}"
+    if normalized.lower().startswith(("http://", "https://")):
+        return _HttpProxyAiohttpSession(normalized)
+    try:
+        return AiohttpSession(proxy=normalized)
+    except RuntimeError:
+        logger.warning(
+            "Telegram bot proxy %s requires aiohttp-socks; falling back to direct "
+            "connection (use an http:// proxy such as http://127.0.0.1:10809).",
+            _mask_proxy_url(normalized),
+        )
+        return None
+
+
+def create_bot(token: str, proxy_url: str | None = None) -> Bot:
+    """Create an aiogram Bot instance with HTML parse mode and optional proxy."""
+    resolved_proxy = get_bot_proxy_url() if proxy_url is None else proxy_url
+    session = _build_bot_session(resolved_proxy)
+    kwargs: dict[str, Any] = {
+        "token": token,
+        "default": DefaultBotProperties(parse_mode=ParseMode.HTML),
+    }
+    if session is not None:
+        kwargs["session"] = session
+    return Bot(**kwargs)
 
 
 def create_dispatcher(webapp_url: str | None = None) -> Dispatcher:
@@ -85,15 +139,21 @@ async def _run_bot_polling(settings: Settings) -> None:
     delay = POLLING_BACKOFF_MIN_SECONDS
 
     while True:
-        bot = create_bot(settings.bot_token)
+        bot = create_bot(settings.bot_token, settings.bot_proxy_url)
         menu_watcher: asyncio.Task[None] | None = None
         try:
             await sync_menu_button(bot)
             await bot.delete_webhook(drop_pending_updates=True)
             delay = POLLING_BACKOFF_MIN_SECONDS
+            proxy_note = (
+                f", BOT_PROXY={_mask_proxy_url(settings.bot_proxy_url)}"
+                if settings.bot_proxy_url
+                else ""
+            )
             logger.info(
-                "Starting Telegram bot polling (WEBAPP_URL=%s)",
+                "Starting Telegram bot polling (WEBAPP_URL=%s%s)",
                 get_webapp_url() or settings.webapp_url,
+                proxy_note,
             )
             menu_watcher = asyncio.create_task(
                 _watch_menu_button(bot), name="menu-button-watcher"
