@@ -75,7 +75,15 @@ def validate_init_data(init_data: str, bot_token: str) -> InitDataResult:
     if not raw:
         return InitDataResult(user_id=None, reason="initData is empty")
 
-    pairs = parse_qsl(raw, keep_blank_values=True)
+    try:
+        pairs = parse_qsl(raw, keep_blank_values=True, strict_parsing=True)
+    except ValueError:
+        return InitDataResult(user_id=None, reason="initData format is invalid")
+
+    keys = [key for key, _ in pairs]
+    if len(keys) != len(set(keys)):
+        return InitDataResult(user_id=None, reason="initData contains duplicate fields")
+
     provided_hash = dict(pairs).get("hash", "")
     if not provided_hash:
         return InitDataResult(user_id=None, reason="hash field is missing")

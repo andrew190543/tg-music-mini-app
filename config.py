@@ -16,6 +16,8 @@ _ENV_FILE_KEYS = frozenset(dotenv_values(ENV_PATH))
 
 DEFAULT_DB_PATH = "data/music.db"
 DEFAULT_PORT = 8080
+YTMUSIC_LANGUAGE_DEFAULT = "en"
+YTMUSIC_CHART_COUNTRY_DEFAULT = "RU"
 _DISABLED_PROXY_VALUES = frozenset({"none", "off", "direct", "false", "0"})
 
 
@@ -71,9 +73,69 @@ def get_proxy_url() -> str:
     """Return explicit proxy URL from ``YTDLP_PROXY`` or ``PROXY_URL``."""
     for key in ("YTDLP_PROXY", "PROXY_URL", "HTTPS_PROXY", "HTTP_PROXY"):
         val = _reread_env_value(key).strip().strip("\"'")
-        if val:
-            return val
+        if not val:
+            continue
+        if val.lower() in _DISABLED_PROXY_VALUES:
+            return ""
+        return val if "://" in val else f"http://{val}"
     return ""
+
+
+def read_explicit_proxy_env() -> tuple[bool, str]:
+    """Return ``(is_set, proxy_url)`` from environment variables or ``.env``."""
+    try:
+        env_values = dotenv_values(ENV_PATH)
+    except Exception:
+        env_values = {}
+
+    for var_name in (
+        "YTDLP_PROXY",
+        "PROXY_URL",
+        "HTTPS_PROXY",
+        "https_proxy",
+        "HTTP_PROXY",
+        "http_proxy",
+        "ALL_PROXY",
+        "all_proxy",
+    ):
+        raw = os.environ.get(var_name)
+        if raw is None or not raw.strip():
+            file_val = env_values.get(var_name)
+            if file_val is not None:
+                raw = str(file_val or "")
+            elif var_name in _ENV_FILE_KEYS:
+                raw = ""
+            else:
+                raw = os.getenv(var_name, "")
+        if raw is not None and raw.strip():
+            explicit = raw.strip().strip("\"'")
+            if explicit.lower() in _DISABLED_PROXY_VALUES:
+                return True, ""
+            return True, explicit if "://" in explicit else f"http://{explicit}"
+    return False, ""
+
+
+def get_ytmusic_language() -> str:
+    """Return the active YouTube Music UI language code."""
+    return (
+        _reread_env_value("YTMUSIC_LANGUAGE", YTMUSIC_LANGUAGE_DEFAULT)
+        .strip()
+        .strip("\"'")
+        or YTMUSIC_LANGUAGE_DEFAULT
+    )
+
+
+def get_ytmusic_chart_country() -> str:
+    """Return the ISO 3166-1 Alpha-2 country code for YTMusic charts."""
+    return (
+        _reread_env_value(
+            "YTMUSIC_CHART_COUNTRY", YTMUSIC_CHART_COUNTRY_DEFAULT
+        )
+        .strip()
+        .strip("\"'")
+        .upper()
+        or YTMUSIC_CHART_COUNTRY_DEFAULT
+    )
 
 
 def get_bot_proxy_url() -> str:

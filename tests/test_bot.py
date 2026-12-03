@@ -11,6 +11,7 @@ from bot.handlers import (
     build_player_keyboard,
     build_player_url,
     configure_menu_button,
+    refresh_known_menu_buttons,
     reset_menu_button_cache,
     send_welcome,
 )
@@ -222,3 +223,20 @@ async def test_create_bot_skips_proxy_when_disabled():
         assert type(bot.session) is AiohttpSession
     finally:
         await bot.session.close()
+
+
+@pytest.mark.asyncio
+async def test_refresh_known_menu_buttons_updates_default_and_chat_scopes():
+    bot = FakeBot()
+
+    await configure_menu_button(bot, "https://old.example")
+    await configure_menu_button(bot, "https://old.example", chat_id=42)
+    assert len(bot.calls) == 2
+
+    ok = await refresh_known_menu_buttons(bot, "https://new.example")
+    assert ok is True
+    assert len(bot.calls) == 4
+    assert bot.calls[2][1] is None
+    assert bot.calls[2][0].web_app.url == "https://new.example/app/"
+    assert bot.calls[3][1] == 42
+    assert bot.calls[3][0].web_app.url == "https://new.example/app/"

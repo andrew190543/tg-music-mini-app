@@ -19,9 +19,18 @@ from aiogram.enums import ParseMode
 from fastapi import FastAPI
 
 from backend.api import create_app
-from backend.audio_service import close_stream_client, get_trending_tracks
+from backend.audio_service import (
+    close_stream_client,
+    get_trending_tracks,
+    request_audio_service_shutdown,
+    reset_audio_service_shutdown,
+)
 from backend.db import Database
-from bot.handlers import build_router, configure_menu_button
+from bot.handlers import (
+    build_router,
+    configure_menu_button,
+    refresh_known_menu_buttons,
+)
 from config import Settings, get_bot_proxy_url, get_webapp_url, load_settings
 
 logger = logging.getLogger(__name__)
@@ -123,7 +132,7 @@ async def _watch_menu_button(bot: Bot) -> None:
     while True:
         await asyncio.sleep(MENU_SYNC_INTERVAL_SECONDS)
         with contextlib.suppress(Exception):
-            await sync_menu_button(bot)
+            await refresh_known_menu_buttons(bot, get_webapp_url())
 
 
 async def _run_bot_polling(settings: Settings) -> None:
@@ -188,6 +197,7 @@ def build_lifespan(settings: Settings):
 
     @asynccontextmanager
     async def lifespan(app: FastAPI) -> AsyncIterator[None]:
+        reset_audio_service_shutdown()
         database = Database(settings.db_path)
         await database.connect()
         app.state.db = database
@@ -201,6 +211,7 @@ def build_lifespan(settings: Settings):
         try:
             yield
         finally:
+            request_audio_service_shutdown()
             warm_task.cancel()
             bot_task.cancel()
             with contextlib.suppress(asyncio.CancelledError, Exception):
@@ -222,6 +233,14 @@ def create_runtime_app(settings: Settings | None = None) -> FastAPI:
     )
 
 
+class _GracefulServer(uvicorn.Server):
+    """Uvicorn server that aborts in-flight audio downloads immediately on exit signal."""
+
+    def handle_exit(self, sig: int, frame: Any) -> None:
+        request_audio_service_shutdown()
+        super().handle_exit(sig, frame)
+
+
 def main() -> None:
     settings = load_settings()
     logging.basicConfig(
@@ -232,7 +251,7 @@ def main() -> None:
 
     app = create_runtime_app(settings)
 
-    uvicorn.run(
+    config = uvicorn.Config(
         app,
         host=settings.host,
         port=settings.port,
@@ -242,6 +261,7 @@ def main() -> None:
         timeout_keep_alive=75,
         timeout_graceful_shutdown=15,
     )
+    _GracefulServer(config).run()
 
 
 if __name__ == "__main__":

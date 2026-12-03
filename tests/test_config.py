@@ -182,3 +182,56 @@ def test_get_bot_proxy_url_falls_back_to_ytdlp_and_allows_override(
     env_path.write_text("BOT_PROXY=http://127.0.0.1:20171\n", encoding="utf-8")
     settings = load_settings()
     assert settings.bot_proxy_url == "http://127.0.0.1:20171"
+
+
+def test_ytmusic_config_helpers_read_env_file(tmp_path, monkeypatch):
+    env_path = tmp_path / "custom.env"
+    monkeypatch.setattr(config, "ENV_PATH", env_path)
+    monkeypatch.delenv("YTMUSIC_LANGUAGE", raising=False)
+    monkeypatch.delenv("YTMUSIC_CHART_COUNTRY", raising=False)
+
+    env_path.write_text("", encoding="utf-8")
+    assert config.get_ytmusic_language() == "en"
+    assert config.get_ytmusic_chart_country() == "RU"
+
+    env_path.write_text(
+        "YTMUSIC_LANGUAGE=ru\nYTMUSIC_CHART_COUNTRY=us\n", encoding="utf-8"
+    )
+    assert config.get_ytmusic_language() == "ru"
+    assert config.get_ytmusic_chart_country() == "US"
+
+
+def test_read_explicit_proxy_env_handles_scheme_disabled_and_priority(
+    tmp_path, monkeypatch
+):
+    env_path = tmp_path / "custom.env"
+    env_path.write_text("", encoding="utf-8")
+    monkeypatch.setattr(config, "ENV_PATH", env_path)
+    for key in (
+        "YTDLP_PROXY",
+        "PROXY_URL",
+        "HTTPS_PROXY",
+        "https_proxy",
+        "HTTP_PROXY",
+        "http_proxy",
+        "ALL_PROXY",
+        "all_proxy",
+    ):
+        monkeypatch.delenv(key, raising=False)
+
+    assert config.read_explicit_proxy_env() == (False, "")
+
+    monkeypatch.setenv("YTDLP_PROXY", "127.0.0.1:10809")
+    assert config.read_explicit_proxy_env() == (True, "http://127.0.0.1:10809")
+
+    monkeypatch.setenv("YTDLP_PROXY", "none")
+    monkeypatch.setenv("HTTPS_PROXY", "http://127.0.0.1:8888")
+    assert config.read_explicit_proxy_env() == (True, "")
+
+    monkeypatch.delenv("YTDLP_PROXY", raising=False)
+    monkeypatch.delenv("HTTPS_PROXY", raising=False)
+    env_path.write_text("PROXY_URL=127.0.0.1:2080\n", encoding="utf-8")
+    assert config.read_explicit_proxy_env() == (True, "http://127.0.0.1:2080")
+
+    env_path.write_text("YTDLP_PROXY=none\n", encoding="utf-8")
+    assert config.get_proxy_url() == ""

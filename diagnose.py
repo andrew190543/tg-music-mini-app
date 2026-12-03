@@ -57,9 +57,35 @@ class ActionResult:
         return f"[FAIL] {self.name} :: {'; '.join(self.errors)}"
 
 
+_DISABLED_PROXY_VALUES = frozenset({"none", "off", "direct", "false", "0"})
+
+
 def _read_env() -> dict[str, Any]:
+    if not ENV_PATH.is_file():
+        return {}
     values = dotenv_values(ENV_PATH)
     return dict(values or {})
+
+
+def _resolve_http_proxy(values: dict[str, Any]) -> str:
+    for key in (
+        "BOT_PROXY",
+        "TELEGRAM_PROXY",
+        "PROXY_URL",
+        "HTTPS_PROXY",
+        "HTTP_PROXY",
+        "YTDLP_PROXY",
+    ):
+        raw = str(values.get(key) or os.getenv(key, "")).strip().strip("\"'")
+        if not raw:
+            continue
+        if raw.lower() in _DISABLED_PROXY_VALUES:
+            return ""
+        normalized = raw if "://" in raw else f"http://{raw}"
+        if normalized.lower().startswith(("http://", "https://")):
+            return normalized
+        return ""
+    return ""
 
 
 def check_env() -> tuple[int | None, str, ActionResult]:
@@ -71,12 +97,13 @@ def check_env() -> tuple[int | None, str, ActionResult]:
     values = _read_env()
     result.ok(f"loaded {ENV_PATH}")
 
-    raw_port = str(values.get("PORT", "")).strip() or str(
+    raw_port = str(values.get("PORT") or "").strip().strip("\"'") or str(
         os.getenv("PORT", DEFAULT_PORT)
     )
-    raw_url = str(values.get("WEBAPP_URL", "")).strip().rstrip("/") or os.getenv(
-        "WEBAPP_URL", ""
-    ).strip().rstrip("/")
+    raw_url = (
+        str(values.get("WEBAPP_URL") or "").strip().strip("\"'").rstrip("/")
+        or os.getenv("WEBAPP_URL", "").strip().strip("\"'").rstrip("/")
+    )
 
     port: int | None = None
     try:
@@ -245,13 +272,17 @@ def check_tunnel(webapp_url: str) -> ActionResult:
     try:
         request = urllib.request.Request(url, headers=headers)
         with urllib.request.urlopen(request, timeout=TUNNEL_TIMEOUT) as response:
-            body = response.read(500).decode("utf-8", "replace")
-            if response.status == 200 and "TG Music" in body:
+            body = response.read(1024).decode("utf-8", "replace")
+            if response.status == 200 and (
+                "<title>Музыка</title>" in body
+                or "TG Music" in body
+                or "./app.js" in body
+            ):
                 result.ok(f"{url} -> {response.status}")
             elif response.status == 200:
                 result.warn(
                     f"{url} -> 200, но тело не похоже на Mini App "
-                    f"(первые 500 символов: {body!r})"
+                    f"(первые 500 символов: {body[:500]!r})"
                 )
             else:
                 result.fail(f" {url} -> {response.status}")
@@ -268,9 +299,10 @@ def check_tunnel(webapp_url: str) -> ActionResult:
 def check_telegram_menu(chat_id: int | None = None) -> ActionResult:
     """Read the Telegram menu button with/without a concrete chat id."""
     result = ActionResult("Telegram getChatMenuButton")
-    token = _read_env().get("BOT_TOKEN", "")
+    values = _read_env()
+    token = str(values.get("BOT_TOKEN") or os.getenv("BOT_TOKEN", "")).strip().strip("\"'")
 
-    if not str(token or "").strip():
+    if not token:
         # Deployment without a bot token is valid (API-only mode): report it
         # as a warning so diagnostics exit cleanly instead of failing.
         result.warn("BOT_TOKEN не задан — проверка getMenuButton пропущена")
@@ -279,8 +311,16 @@ def check_telegram_menu(chat_id: int | None = None) -> ActionResult:
     endpoint = "https://api.telegram.org/bot" + token + "/getChatMenuButton"
     if chat_id is not None:
         endpoint += "?chat_id=" + str(chat_id)
+    http_proxy = _resolve_http_proxy(values)
+    opener = (
+        urllib.request.build_opener(
+            urllib.request.ProxyHandler({"http": http_proxy, "https": http_proxy})
+        )
+        if http_proxy
+        else urllib.request.build_opener()
+    )
     try:
-        with urllib.request.urlopen(endpoint, timeout=TELEGRAM_TIMEOUT) as response:
+        with opener.open(endpoint, timeout=TELEGRAM_TIMEOUT) as response:
             payload = json.load(response)
         if not payload.get("ok"):
             result.fail(f"Telegram вернул not ok: {payload.get('description')}")
@@ -294,7 +334,7 @@ def check_telegram_menu(chat_id: int | None = None) -> ActionResult:
 
         if button_type == "web_app" and url:
             pretty = f"{url} ({text!r})"
-            if url.endswith(expected_extension.removesuffix("/")):
+            if url.endswith(expected_extension):
                 pretty += " [tail OK]"
             else:
                 result.warn(f"Expected {pretty} to end with {expected_extension}")
@@ -304,7 +344,8 @@ def check_telegram_menu(chat_id: int | None = None) -> ActionResult:
                 f"Telegram вернул {button_type!r}, ожидаем web_app {url!r}"
             )
     except Exception as exc:
-        result.fail(f"Telegram запрос не удался: {exc}")
+        safe_err = str(exc).replace(token, "<BOT_TOKEN>")
+        result.fail(f"Telegram запрос не удался: {safe_err}")
     return result
 
 

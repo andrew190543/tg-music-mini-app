@@ -155,3 +155,19 @@ def test_blank_bot_token_reported():
 
     assert result.ok is False
     assert result.reason == "bot token is not configured"
+
+
+def test_duplicate_fields_rejected():
+    init_data = make_init_data(user_id=9001) + "&user=%7B%22id%22%3A1%7D"
+
+    result = validate_init_data(init_data, BOT_TOKEN)
+
+    assert result.ok is False
+    assert "duplicate" in result.reason
+
+
+def test_malformed_query_string_rejected():
+    result = validate_init_data("not-a-valid-query-string", BOT_TOKEN)
+
+    assert result.ok is False
+    assert "invalid" in result.reason

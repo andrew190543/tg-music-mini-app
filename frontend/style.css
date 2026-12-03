@@ -29,6 +29,7 @@
   --success-color: #2fd07b;
 
   /* Safe-area & viewport bounds (updated dynamically by Telegram SDK) */
+  --tg-viewport-h: var(--tg-viewport-height, 100dvh);
   --tg-viewport-stable-h: 100dvh;
   --safe-top: env(safe-area-inset-top, 0px);
   --safe-bottom: env(safe-area-inset-bottom, 0px);
@@ -116,7 +117,8 @@ svg {
   position: relative;
   display: flex;
   flex-direction: column;
-  height: var(--tg-viewport-stable-h, 100dvh);
+  height: var(--tg-viewport-h, var(--tg-viewport-height, 100dvh));
+  min-height: 100%;
   background: var(--studio-bg);
   isolation: isolate;
 }
@@ -559,6 +561,7 @@ body.is-playing .brand-strip__pill {
   min-height: 0;
   overflow-y: auto;
   overflow-x: hidden;
+  overscroll-behavior-y: contain;
   -webkit-overflow-scrolling: touch;
   padding: 14px 14px calc(var(--dock-height) + var(--inset-bottom) + 28px);
   scrollbar-width: thin;
@@ -2266,10 +2269,13 @@ body.is-playing .mini-player__cover {
   position: fixed;
   inset: 0;
   z-index: 60;
+  height: var(--tg-viewport-h, var(--tg-viewport-height, 100dvh));
   display: flex;
   justify-content: center;
   background: var(--studio-bg);
   overflow: hidden;
+  touch-action: none;
+  overscroll-behavior: contain;
   opacity: 0;
   visibility: hidden;
   transform: translateY(100%);
@@ -2277,6 +2283,10 @@ body.is-playing .mini-player__cover {
     transform 260ms var(--ease-in),
     opacity 220ms var(--ease-in),
     visibility 260ms ease;
+}
+
+.full-player:not(.is-open) {
+  pointer-events: none;
 }
 
 .full-player.is-open {
@@ -2420,7 +2430,7 @@ html[data-theme="light"] .full-player__backdrop.has-image {
   justify-content: center;
   min-height: 0;
   padding: 14px 0 12px;
-  touch-action: pan-y;
+  touch-action: none;
 }
 
 .player-cover {

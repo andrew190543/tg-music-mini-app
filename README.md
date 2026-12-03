@@ -5,16 +5,12 @@ frontend без сборщика.
 
 ## Что умеет
 
-- искать музыку на YouTube через `yt-dlp` и отсеивать live-стримы, Shorts и
-  слишком длинные видео;
-- стримить аудио через backend-прокси с поддержкой перемотки (`Range`);
-- кэшировать скачанные треки и обложки на диске/в памяти, чтобы повторные
-  включения не качались заново;
-- ходить на YouTube через настраиваемый или автоматически определяемый
-  локальный прокси (переменная `YTDLP_PROXY`);
-- хранить избранное пользователя в SQLite и показывать его во вкладке
-  «Моя музыка»;
-- работать как Telegram Mini App с авторизацией по `initDataUnsafe.user.id`;
+- искать музыку на YouTube Music / YouTube / Deezer (через `ytmusicapi`, `yt-dlp` и Deezer API) и отсеивать live-стримы, Shorts и слишком длинные видео;
+- стримить аудио через локальный дисковый кэш backend с поддержкой перемотки (`Range`);
+- кэшировать скачанные треки и обложки на диске/в памяти, чтобы повторные включения не качались заново;
+- ходить на YouTube и Telegram API через настраиваемый или автоматически определяемый локальный прокси (`YTDLP_PROXY`, `BOT_PROXY`);
+- хранить избранное, плейлисты и историю поиска пользователя в SQLite;
+- работать как Telegram Mini App с HMAC-проверкой `initData` (`AUTH_MODE=auto`) и фоллбэком на `user_id` для локальной разработки;
 - запускать API отдельно от бота, если `BOT_TOKEN` не задан.
 
 ## Локальный запуск
@@ -53,7 +49,7 @@ python main.py
 Для прямой проверки на порту 8080 можно также использовать:
 
 ```bash
-uvicorn main:app --host 0.0.0.0 --port 8080
+uvicorn main:create_runtime_app --factory --host 0.0.0.0 --port 8080
 ```
 
 ## HTTPS-туннель для Telegram
@@ -143,7 +139,7 @@ ngrok http 8080
 
 ```bash
 pytest -q
-python -m compileall backend bot tests main.py config.py
+python -m compileall backend bot tests main.py config.py diagnose.py
 ```
 
 ## Docker
@@ -161,53 +157,16 @@ docker build -t tg-music .
 docker run --rm -p 8080:8080 --env-file .env -v tg-music-data:/app/data tg-music
 ```
 
+Запуск через Docker Compose (`docker-compose.yml` собирает образ из локального `Dockerfile` и монтирует volume `tg-music-data` в `/app/data`):
+
+```bash
+docker compose up -d --build
+```
+
 `/health` доступен сразу, `/api/health` проверяет SQLite. База лежит в
 `DB_PATH=/app/data/music.db`, поэтому каталог `/app/data` смонтирован как volume.
 Аудио-кэш живёт в `/tmp/tg-music-audio-cache` и сбрасывается при рестарте
 контейнера — это нормально.
-
-## Полная автоматизация: GitHub Actions + Watchtower
-
-`.github/workflows/docker.yml` при каждом push в `main` (и вручную через
-`workflow_dispatch`) собирает образ и пушит две метки:
-
-- `ghcr.io/andrew190543/tg-music-mini-app:latest`
-- `ghcr.io/andrew190543/tg-music-mini-app:<sha>`
-
-`GITHUB_TOKEN` выдаётся Actions автоматически — дополнительный secret для pushes
-не нужен. Если пакет приватный, откройте доступ публично в настройках пакета
-(`Settings → Packages`) или создайте PAT с правом `read:packages`.
-
-На сервере:
-
-```powershell
-# если пакет приватный, сначала логин (PAT с read:packages):
-echo $env:GHCR_PAT | docker login ghcr.io -u andrew190543 --password-stdin
-
-copy .env.example .env   # заполните BOT_TOKEN и WEBAPP_URL
-docker compose up -d
-```
-
-`docker-compose.yml` поднимает само приложение и Watchtower. Watchtower раз в
-60 секунд проверяет `ghcr.io/andrew190543/tg-music-mini-app:latest` и
-перезапускает только контейнер с меткой
-`com.centurylinklabs.watchtower.enable=true`. При обновлении используется тот же
-именованный volume `tg-music-data`, поэтому избранное и плейлисты сохраняются.
-
-Для приватного GHCR-пакета Watchtower тоже нужен доступ к registry. Создайте
-отдельный конфиг (он уже в `.gitignore` / `.dockerignore`):
-
-```powershell
-$pair = "andrew190543:$env:GHCR_PAT"
-$auth = [Convert]::ToBase64String([Text.Encoding]::ASCII.GetBytes($pair))
-New-Item -ItemType Directory -Force watchtower-docker | Out-Null
-'{ "auths": { "ghcr.io": { "auth": "' + $auth + '" } } }' |
-  Set-Content watchtower-docker\config.json -NoNewline
-```
-
-Затем раскомментируйте в `docker-compose.yml` строку монтирования
-`./watchtower-docker/config.json:/config.json:ro` и `DOCKER_CONFIG: /config.json`
-в блоке `watchtower`.
 
 Не забудьте: `WEBAPP_URL` должен быть публичным `https://`-адресом без `/app`
 (бот добавит путь сам). Для локального теста подойдёт туннель из раздела выше.

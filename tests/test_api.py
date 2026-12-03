@@ -1084,26 +1084,18 @@ def test_wave_personalized_strict_mode_skips_unsigned(tmp_path, monkeypatch):
 
 
 def test_wave_mood_profile_pool_is_randomized(tmp_path, monkeypatch):
-    """The wave backend must keep fresh, wide query pools per vibe."""
+    """Mood wave fetches YT Music mood playlists and randomizes track order."""
+    from backend import audio_service
     from backend.audio_service import (
-        WAVE_MOOD_QUERIES,
+        AudioServiceError,
         build_taste_profile,
         get_wave_by_mood,
     )
 
-    # The wave engine consumes the module's shared PRNG (shuffle/samples):
-    # snapshot and restore its state so later tests (e.g. the trending
-    # order test in test_audio_service.py) keep their expected sequence.
     import random as random_module
 
     rng_state = random_module.getstate()
     try:
-        for vibe, queries in WAVE_MOOD_QUERIES.items():
-            assert len(queries) >= 25, vibe
-            assert len(set(queries)) == len(queries), vibe
-
-        # Deterministic mode without a sample: every ranked artist, fixed
-        # suffix.
         favorites = [
             {
                 "track_id": f"t{index}",
@@ -1116,158 +1108,315 @@ def test_wave_mood_profile_pool_is_randomized(tmp_path, monkeypatch):
         assert len(profile) == 8
         assert profile[0] == "Artist 0 official audio"
 
-        # Randomized mode: 5 sampled artists, shuffled wording.
         sampled = build_taste_profile(favorites, sample_size=5)
         assert len(sampled) == 5
-        assert all(
-            any(query.startswith(f"Artist {index}") for query in sampled)
-            for index in range(10)
-        ) is False  # only 5 of 10 artists can be present
 
-        handles = {"calm": tuple(f"probe-query-{i}" for i in range(12))}
-        monkeypatch.setattr("backend.audio_service.WAVE_MOOD_QUERIES", handles)
-
-        seen_calls: list[list[str]] = []
-        call_counter = itertools.count()
-
-        async def fake_search(query, limit, pool_size=None):
-            seen_calls.append([query])
-            batch = next(call_counter)
-            return [
-                {
-                    "track_id": f"{query}-b{batch}-{index}",
-                    "title": f"Wave {query} {batch} {index}",
-                    "artist": f"Artist {query}-b{batch}-{index}",
-                    "duration": 150,
-                    "thumbnail": "",
+        def fake_ytm_call(method_name, *args, **kwargs):
+            if method_name == "get_mood_categories":
+                return {
+                    "Moods": [
+                        {"title": "Chill", "params": "p-chill"},
+                        {"title": "Focus", "params": "p-focus"},
+                    ]
                 }
-                for index in range(3)
-            ]
+            if method_name == "get_mood_playlists":
+                return [
+                    {"playlistId": "PL-1"},
+                    {"playlistId": "PL-2"},
+                ]
+            if method_name == "get_playlist":
+                pid = args[0]
+                return {
+                    "tracks": [
+                        {
+                            "videoId": f"{pid}-v{i}",
+                            "title": f"Calm Song {pid} {i}",
+                            "artists": [{"name": f"Performer {pid}-{i}"}],
+                            "duration_seconds": 180,
+                            "thumbnails": [
+                                {"url": "https://lh3.googleusercontent.com/cover=w120-h120", "width": 120, "height": 120}
+                            ],
+                        }
+                        for i in range(12)
+                    ]
+                }
+            return None
 
-        monkeypatch.setattr("backend.audio_service.search_tracks", fake_search)
+        monkeypatch.setattr(audio_service, "_ytmusic_call_sync", fake_ytm_call)
+
+        async def empty_deezer(*args, **kwargs):
+            return []
+
+        monkeypatch.setattr(
+            audio_service, "_fetch_deezer_mood_radio_tracks", empty_deezer
+        )
 
         random_module.seed(1)
-        first_batch = asyncio.run(get_wave_by_mood("calm", limit=18))
-        assert len(first_batch) == 18
-        assert seen_calls, "get_wave_by_mood must fire its query batch"
-        # One limited-18 run with 3 tracks per answer needs exactly the
-        # 7-query sketch (3*7 = 21 candidates >= 18), never the whole pool.
-        assert len(seen_calls) == 7
-        assert len({call[0] for call in seen_calls}) == 7
-        sorted_first_calls = sorted(seen_calls)
+        batch = asyncio.run(get_wave_by_mood("calm", limit=18))
+        assert len(batch) == 18
+        assert all(track["thumbnail"].endswith("=w1200-h1200") for track in batch)
+        assert [t["track_id"] for t in batch] != sorted(
+            t["track_id"] for t in batch
+        )
 
-        # A different seed samples a different sketch: every run of the
-        # wave is fresh instead of repeating the same three queries.
-        seen_calls.clear()
-        random_module.seed(2)
-        second_batch = asyncio.run(get_wave_by_mood("calm", limit=18))
-        assert len(second_batch) == 18
-        assert len(seen_calls) == 7
-        assert sorted(seen_calls) != sorted_first_calls
-
-        # Both runs: randomized track order on top of the merged batches.
-        assert [track["track_id"] for track in first_batch] != [
-            track["track_id"] for track in sorted(
-                first_batch, key=lambda track: track["track_id"]
-            )
-        ]
+        with pytest.raises(AudioServiceError):
+            asyncio.run(get_wave_by_mood("unknown-vibe", limit=5))
     finally:
         random_module.setstate(rng_state)
 
 
 def test_wave_favorite_parser_and_title_dedupe():
-    from backend.audio_service import _merge_wave_results, _parse_favorite_item, build_taste_profile
+    from backend.audio_service import (
+        _WaveCollector,
+        _parse_favorite_item,
+        build_taste_profile,
+    )
 
     for sep in ("-", "–", "—"):
-        parsed = _parse_favorite_item({"title": f"Miyagi & Andy Panda {sep} Tantra (Official Audio)", "artist": "Hajime"})
+        parsed = _parse_favorite_item(
+            {
+                "title": f"Miyagi & Andy Panda {sep} Tantra (Official Audio)",
+                "artist": "Official Channel",
+            }
+        )
         assert parsed["artist"] == "Miyagi & Andy Panda"
         assert parsed["title"] == "Tantra"
-        assert "Miyagi & Andy Panda" in build_taste_profile([{"title": f"Miyagi & Andy Panda {sep} Tantra", "artist": "Hajime"}])[0]
+        assert (
+            "Miyagi & Andy Panda"
+            in build_taste_profile(
+                [
+                    {
+                        "title": f"Miyagi & Andy Panda {sep} Tantra",
+                        "artist": "Official Channel",
+                    }
+                ]
+            )[0]
+        )
 
-    assert _parse_favorite_item({"title": "Artist - slowed phonk song", "artist": "Channel"})["vibe"] == "aggressive"
-    assert _parse_favorite_item({"title": "Artist - lofi ambient", "artist": "Channel"})["vibe"] == "calm"
-    result = _merge_wave_results([[{"track_id": "reupload", "title": "Tantra [Official Video]", "artist": "Other", "duration": 180}]], 2, set(), {"tantra"})
-    assert result == []
+    # Real non-aggregator artist keeps its artist metadata intact.
+    direct = _parse_favorite_item(
+        {"title": "Part One - Intro", "artist": "Hajime"}
+    )
+    assert direct["artist"] == "Hajime"
+    assert direct["title"] == "Part One - Intro"
+
+    collector = _WaveCollector(
+        5, favorite_ids={"liked-1"}, favorite_titles={"tantra"}
+    )
+    added = collector.add_batch(
+        [
+            {
+                "track_id": "reupload",
+                "title": "Tantra [Official Video]",
+                "artist": "Other",
+                "duration": 180,
+            },
+            {
+                "track_id": "liked-1",
+                "title": "Different",
+                "artist": "Artist",
+                "duration": 180,
+            },
+            {
+                "track_id": "fresh-1",
+                "title": "Fresh Track",
+                "artist": "Fresh Artist",
+                "duration": 180,
+            },
+        ]
+    )
+    assert added == 1
+    assert [t["track_id"] for t in collector.tracks] == ["fresh-1"]
 
 
 def test_personal_wave_refills_from_detected_vibe(monkeypatch):
-    import asyncio
+    """Watch-playlist tracks extract singular 'thumbnail' lists and top up via mood wave."""
     from backend import audio_service
 
-    calls = []
-    async def fake_search(queries, per_query):
-        calls.extend(queries)
-        return [[{"track_id": f"new-{len(calls)}", "title": f"New song {len(calls)}", "artist": "Artist", "duration": 180}] for _ in queries]
-    monkeypatch.setattr(audio_service, "_wave_search_queries", fake_search)
-    monkeypatch.setattr(audio_service, "_discover_similar_queries_sync", lambda *args: [])
+    def fake_ytm_call(method_name, *args, **kwargs):
+        if method_name == "get_watch_playlist":
+            return {
+                "tracks": [
+                    {
+                        "videoId": "radio-1",
+                        "title": "Radio Track",
+                        "length": "3:15",
+                        "artists": [{"name": "Radio Artist"}],
+                        "thumbnail": [
+                            {
+                                "url": "https://lh3.googleusercontent.com/xyz=w60-h60-l90-rj",
+                                "width": 60,
+                                "height": 60,
+                            },
+                            {
+                                "url": "https://lh3.googleusercontent.com/xyz=w180-h180-l90-rj",
+                                "width": 180,
+                                "height": 180,
+                            },
+                        ],
+                    }
+                ],
+                "related": None,
+            }
+        return None
+
+    async def empty_deezer(*args, **kwargs):
+        return []
+
+    async def empty_trending(limit=20):
+        return []
+
+    async def fake_mood(vibe, limit=15):
+        return [
+            {
+                "track_id": f"mood-{vibe}-1",
+                "title": "Mood Refill",
+                "artist": "Mood Artist",
+                "duration": 200,
+                "thumbnail": "",
+            }
+        ]
+
+    monkeypatch.setattr(audio_service, "_ytmusic_call_sync", fake_ytm_call)
+    monkeypatch.setattr(
+        audio_service, "_fetch_deezer_artist_radio_tracks", empty_deezer
+    )
+    monkeypatch.setattr(audio_service, "get_trending_tracks", empty_trending)
+    monkeypatch.setattr(audio_service, "get_wave_by_mood", fake_mood)
+
     favorites = [{"track_id": "liked", "title": "Artist - lofi song", "artist": "Channel"}]
-    asyncio.run(audio_service.get_wave_personalized(favorites, limit=1))
-    assert calls
-    assert all(query in audio_service.WAVE_MOOD_QUERIES["calm"] for query in calls if query.startswith(tuple(audio_service.WAVE_MOOD_QUERIES["calm"])))
+    tracks = asyncio.run(audio_service.get_wave_personalized(favorites, limit=2))
+    by_id = {t["track_id"]: t for t in tracks}
+    assert "radio-1" in by_id
+    assert by_id["radio-1"]["thumbnail"] == "https://lh3.googleusercontent.com/xyz=w1200-h1200-l90-rj"
+    assert len(tracks) == 2
 
 
 def test_personal_wave_style_queries_follow_likes(monkeypatch):
-    """Phonk/slowed likes -> wave fires aggressive style queries, not pop."""
-    import asyncio
+    """Deezer + YouTube likes resolve seeds to YTMusic watch radio & related tracks."""
     from backend import audio_service
 
-    calls = []
+    seen_watch_ids: list[str] = []
 
-    async def fake_search(queries, per_query):
-        calls.extend(queries)
-        return [
-            [
+    async def fake_resolve_dz(deezer_id, **kwargs):
+        return "yt-from-dz", ""
+
+    def fake_ytm_call(method_name, *args, **kwargs):
+        if method_name == "get_watch_playlist":
+            vid = kwargs["videoId"]
+            seen_watch_ids.append(vid)
+            return {
+                "tracks": [
+                    {
+                        "videoId": f"rec-{vid}-1",
+                        "title": f"Rec {vid}",
+                        "length": "3:00",
+                        "artists": [{"name": f"Performer {vid}"}],
+                    }
+                ],
+                "related": f"rel-{vid}",
+            }
+        if method_name == "get_song_related":
+            return [
                 {
-                    "track_id": f"yt-{len(calls)}-{i}",
-                    "title": f"New track {len(calls)}-{i}",
-                    "artist": f"Performer {len(calls)}-{i}",
-                    "duration": 180,
+                    "contents": [
+                        {
+                            "videoId": "rel-track-1",
+                            "title": "Related Song",
+                            "artists": [{"name": "Related Artist"}],
+                        }
+                    ]
                 }
-                for i in range(3)
             ]
-        ]
+        return None
 
-    monkeypatch.setattr(audio_service, "_wave_search_queries", fake_search)
-    monkeypatch.setattr(audio_service, "_discover_similar_queries_sync", lambda *args: [])
+    async def empty_deezer(*args, **kwargs):
+        return []
+
+    async def empty_trending(limit=20):
+        return []
+
+    async def empty_mood(vibe, limit=15):
+        return []
+
+    monkeypatch.setattr(
+        audio_service, "_resolve_deezer_to_youtube_id", fake_resolve_dz
+    )
+    monkeypatch.setattr(audio_service, "_ytmusic_call_sync", fake_ytm_call)
+    monkeypatch.setattr(
+        audio_service, "_fetch_deezer_artist_radio_tracks", empty_deezer
+    )
+    monkeypatch.setattr(audio_service, "get_trending_tracks", empty_trending)
+    monkeypatch.setattr(audio_service, "get_wave_by_mood", empty_mood)
+
     favorites = [
-        {"track_id": "liked-1", "title": "Miyagi & Andy Panda - Tantra (Official Audio)", "artist": "Hajime"},
-        {"track_id": "liked-2", "title": "Kordhell - Murder In My Mind (slowed reverb)", "artist": "zardy"},
+        {
+            "track_id": "liked-1",
+            "title": "Miyagi & Andy Panda - Tantra (Official Audio)",
+            "artist": "Official Channel",
+        },
+        {
+            "track_id": "deezer:42",
+            "title": "Murder In My Mind",
+            "artist": "Kordhell",
+            "duration": 180,
+        },
     ]
     tracks = asyncio.run(audio_service.get_wave_personalized(favorites, limit=10))
-    # Real artist wins over the channel name, vibe = aggressive.
-    assert any("Miyagi" in query for query in calls)
-    assert any(query in audio_service.VIBE_STYLE_QUERIES["aggressive"] for query in calls)
-    # Likes exist: the generic trending pop fallback must never be used.
-    assert not any(query in audio_service.TRENDING_FALLBACK_QUERIES for query in calls)
-    #Liked songs themselves never come back.
+    assert set(seen_watch_ids) == {"liked-1", "yt-from-dz"}
     returned_ids = {track["track_id"] for track in tracks}
-    assert not returned_ids & {"liked-1", "liked-2"}
+    assert not returned_ids & {"liked-1", "deezer:42"}
+    assert "rel-track-1" in returned_ids
 
 
 def test_personal_wave_reupload_same_title_filtered(monkeypatch):
     """A re-upload with a different track_id but the same song title is dropped."""
-    import asyncio
     from backend import audio_service
 
-    reupload = {
-        "track_id": "other-upload-999",
-        "title": "Tantra (Official Audio 2026)",
-        "artist": "Random Channel",
-        "duration": 180,
-    }
-    fresh = {
-        "track_id": "brand-new-1",
-        "title": "Completely Different Song",
-        "artist": "Other Artist",
-        "duration": 180,
-    }
+    def fake_ytm_call(method_name, *args, **kwargs):
+        if method_name == "get_watch_playlist":
+            return {
+                "tracks": [
+                    {
+                        "videoId": "other-upload-999",
+                        "title": "Tantra (Official Audio 2026)",
+                        "artists": [{"name": "Random Channel"}],
+                        "length": "3:00",
+                    },
+                    {
+                        "videoId": "brand-new-1",
+                        "title": "Completely Different Song",
+                        "artists": [{"name": "Other Artist"}],
+                        "length": "3:00",
+                    },
+                ],
+                "related": None,
+            }
+        return None
 
-    async def fake_search(queries, per_query):
-        return [[reupload, fresh] for _ in queries]
+    async def empty_deezer(*args, **kwargs):
+        return []
 
-    monkeypatch.setattr(audio_service, "_wave_search_queries", fake_search)
-    monkeypatch.setattr(audio_service, "_discover_similar_queries_sync", lambda *args: [])
-    favorites = [{"track_id": "liked-1", "title": "Miyagi & Andy Panda - Tantra (Official Audio)", "artist": "Hajime"}]
+    async def empty_trending(limit=20):
+        return []
+
+    async def empty_mood(vibe, limit=15):
+        return []
+
+    monkeypatch.setattr(audio_service, "_ytmusic_call_sync", fake_ytm_call)
+    monkeypatch.setattr(
+        audio_service, "_fetch_deezer_artist_radio_tracks", empty_deezer
+    )
+    monkeypatch.setattr(audio_service, "get_trending_tracks", empty_trending)
+    monkeypatch.setattr(audio_service, "get_wave_by_mood", empty_mood)
+
+    favorites = [
+        {
+            "track_id": "liked-1",
+            "title": "Miyagi & Andy Panda - Tantra (Official Audio)",
+            "artist": "Official Channel",
+        }
+    ]
     tracks = asyncio.run(audio_service.get_wave_personalized(favorites, limit=5))
     ids = {track["track_id"] for track in tracks}
     assert "other-upload-999" not in ids
@@ -1276,72 +1425,137 @@ def test_personal_wave_reupload_same_title_filtered(monkeypatch):
 
 
 def test_personal_wave_empty_favorites_uses_trending_mix(monkeypatch):
-    """No likes -> mix from every mood pool plus the trending fallback."""
-    import asyncio
+    """No likes -> trending + mood top-up; search history queries seed watch radio."""
     from backend import audio_service
 
-    calls = []
+    trending_calls: list[int] = []
+    mood_calls: list[str] = []
 
-    async def fake_search(queries, per_query):
-        calls.extend(queries)
+    async def fake_trending(limit=20):
+        trending_calls.append(limit)
         return [
-            [
-                {
-                    "track_id": f"yt-{len(calls)}-{i}",
-                    "title": f"Fresh {len(calls)}-{i}",
-                    "artist": f"Artist {len(calls)}-{i}",
-                    "duration": 180,
-                }
-                for i in range(3)
-            ]
+            {
+                "track_id": f"trend-{i}",
+                "title": f"Trend {i}",
+                "artist": f"Trend Artist {i}",
+                "duration": 180,
+                "thumbnail": "",
+            }
+            for i in range(5)
         ]
 
-    monkeypatch.setattr(audio_service, "_wave_search_queries", fake_search)
-    all_mood = {q for pool in audio_service.WAVE_MOOD_QUERIES.values() for q in pool}
+    async def fake_mood(vibe, limit=15):
+        mood_calls.append(vibe)
+        return [
+            {
+                "track_id": f"mood-{vibe}-{i}",
+                "title": f"Mood {vibe} {i}",
+                "artist": f"Mood Artist {vibe} {i}",
+                "duration": 180,
+                "thumbnail": "",
+            }
+            for i in range(4)
+        ]
+
+    monkeypatch.setattr(audio_service, "get_trending_tracks", fake_trending)
+    monkeypatch.setattr(audio_service, "get_wave_by_mood", fake_mood)
+
     tracks = asyncio.run(audio_service.get_wave_personalized([], limit=15))
-    assert tracks
-    assert calls
-    # Mixes the whole mood space and the trending fallback, not a single vibe.
-    assert any(query in all_mood for query in calls)
-    assert any(query in audio_service.TRENDING_FALLBACK_QUERIES for query in calls)
+    assert len(tracks) == 15
+    assert trending_calls
+    assert mood_calls
+
+    # Search history items (no track_id) resolve via search_tracks and seed radio.
+    search_queries: list[str] = []
+    watch_seeds: list[str] = []
+
+    async def fake_search(query, limit=15):
+        search_queries.append(query)
+        return [
+            {
+                "track_id": "yt-seed-hist",
+                "title": "Get Lucky",
+                "artist": "Daft Punk",
+                "duration": 240,
+                "thumbnail": "",
+            }
+        ]
+
+    def fake_ytm_call(method_name, *args, **kwargs):
+        if method_name == "get_watch_playlist":
+            watch_seeds.append(kwargs["videoId"])
+            return {
+                "tracks": [
+                    {
+                        "videoId": "radio-hist-1",
+                        "title": "Instant Crush",
+                        "artists": [{"name": "Daft Punk"}],
+                        "length": "5:37",
+                    }
+                ],
+                "related": None,
+            }
+        return None
+
+    async def empty_deezer(*args, **kwargs):
+        return []
+
+    monkeypatch.setattr(audio_service, "search_tracks", fake_search)
+    monkeypatch.setattr(audio_service, "_ytmusic_call_sync", fake_ytm_call)
+    monkeypatch.setattr(
+        audio_service, "_fetch_deezer_artist_radio_tracks", empty_deezer
+    )
+
+    hist_tracks = asyncio.run(
+        audio_service.get_wave_personalized(
+            [{"title": "Daft Punk", "artist": ""}], limit=2
+        )
+    )
+    assert search_queries == ["Daft Punk"]
+    assert watch_seeds == ["yt-seed-hist"]
+    assert {t["track_id"] for t in hist_tracks} == {
+        "radio-hist-1",
+        "yt-seed-hist",
+    }
 
 
 def test_discover_similar_tracks_sync_uses_deezer(monkeypatch):
-    """Deezer discovery: top songs of the liked artist minus already-liked titles."""
+    """Deezer artist radio fallback resolves artist id and returns filtered radio tracks."""
     from backend import audio_service
 
-    class FakeClient:
-        def __init__(self, *args, **kwargs):
-            pass
+    async def fake_deezer_get_json(url, *, params=None, timeout=8.0):
+        if "search/artist" in url:
+            return {"data": [{"id": 42}]}
+        if "/artist/42/radio" in url:
+            return {
+                "data": [
+                    {
+                        "id": 2,
+                        "title": "Utopia",
+                        "artist": {"name": "Miyagi"},
+                        "duration": 210,
+                        "album": {
+                            "cover_xl": "https://cdn-images.dzcdn.net/images/cover/abc/500x500-000000-80-0-0.jpg"
+                        },
+                    },
+                    {
+                        "id": 3,
+                        "title": "Too Short",
+                        "artist": {"name": "Miyagi"},
+                        "duration": 15,
+                    },
+                ]
+            }
+        return {"data": []}
 
-        def __enter__(self):
-            return self
-
-        def __exit__(self, *args):
-            return False
-
-        def get(self, url, params=None):
-            import types
-
-            def _json():
-                if "search/artist" in url:
-                    return {"data": [{"id": 42}]}
-                if "/top" in url:
-                    return {"data": [
-                        {"id": 1, "title": "Tantra", "artist": {"name": "Miyagi"}, "duration": 200},
-                        {"id": 2, "title": "Utopia", "artist": {"name": "Miyagi"}, "duration": 210},
-                    ]}
-                if "/related" in url:
-                    return {"data": [{"id": 77, "name": "Related Artist"}]}
-                return {"data": []}
-
-            return types.SimpleNamespace(json=_json)
-
-    monkeypatch.setattr(audio_service.httpx, "Client", FakeClient)
-    discovered = audio_service._discover_similar_queries_sync(["Miyagi"], {"tantra"}, 10)
-    # Already-liked "Tantra" is skipped, the other top song comes through.
-    assert not any("Tantra" in q for q in discovered)
-    assert any("Utopia" in q for q in discovered)
+    monkeypatch.setattr(audio_service, "_deezer_get_json", fake_deezer_get_json)
+    discovered = asyncio.run(
+        audio_service._fetch_deezer_artist_radio_tracks(["Miyagi"], 10, 10.0)
+    )
+    assert len(discovered) == 1
+    assert discovered[0]["track_id"] == "deezer:2"
+    assert discovered[0]["title"] == "Utopia"
+    assert "1000x1000" in discovered[0]["thumbnail"]
 
 
 def test_thumb_endpoint_validation_success_and_fallback(tmp_path, monkeypatch):
@@ -1419,3 +1633,110 @@ def test_rate_limiter_returns_429_when_limit_exceeded(tmp_path, monkeypatch):
             assert blocked.status_code == 429
     finally:
         api_module._search_limiter._hits.clear()
+
+
+def test_stream_endpoint_returns_503_when_shutting_down(tmp_path, monkeypatch):
+    app = create_app(db_path=tmp_path / "api.db")
+
+    with TestClient(app) as client:
+        monkeypatch.setattr(
+            api_module, "is_audio_service_shutting_down", lambda: True
+        )
+        resp = client.get("/api/stream", params={"track_id": "deezer:719670792"})
+        assert resp.status_code == 503
+
+
+@pytest.mark.asyncio
+async def test_serve_audio_stream_cancels_when_client_disconnects(monkeypatch):
+    cancelled = asyncio.Event()
+
+    async def slow_cached(track_id: str):
+        try:
+            await asyncio.sleep(10.0)
+        except asyncio.CancelledError:
+            cancelled.set()
+            raise
+
+    class DisconnectedRequest:
+        async def is_disconnected(self) -> bool:
+            return True
+
+    monkeypatch.setattr(api_module, "get_cached_audio_file", slow_cached)
+    response = await api_module._serve_audio_stream(
+        "deezer:719670792", request=DisconnectedRequest()  # type: ignore[arg-type]
+    )
+    assert response.status_code == 499
+    assert cancelled.is_set()
+
+
+def test_graceful_server_handle_exit_triggers_audio_shutdown(tmp_path):
+    import signal
+    import uvicorn
+    import main as main_module
+    from backend import audio_service
+
+    app = create_app(db_path=tmp_path / "api.db")
+    server = main_module._GracefulServer(uvicorn.Config(app))
+    audio_service.reset_audio_service_shutdown()
+    try:
+        server.handle_exit(signal.SIGINT, None)
+        assert audio_service.is_audio_service_shutting_down() is True
+    finally:
+        audio_service.reset_audio_service_shutdown()
+
+
+def test_long_track_id_and_img_youtube_thumb_contracts(tmp_path, monkeypatch):
+    app = create_app(db_path=tmp_path / "api.db")
+    long_url_id = "https://example.com/tracks/" + ("a" * 260)
+
+    async def ok_thumb(url: str):
+        return b"img", "image/jpeg"
+
+    monkeypatch.setattr(api_module, "fetch_thumbnail_bytes", ok_thumb)
+
+    with TestClient(app) as client:
+        fav = client.post(
+            "/api/favorites",
+            json={"user_id": 10, "track_id": long_url_id, "title": "Long URL Track"},
+        )
+        assert fav.status_code == 200
+        assert fav.json()["added"] is True
+
+        pl = client.post("/api/playlists", json={"user_id": 10, "title": "URLs"}).json()
+        added = client.post(
+            f"/api/playlists/{pl['id']}/tracks",
+            json={"user_id": 10, "track_id": long_url_id, "title": "Long URL Track"},
+        )
+        assert added.status_code == 200
+        assert added.json()["added"] is True
+
+        thumb_resp = client.get(
+            "/api/thumb",
+            params={"u": "https://img.youtube.com/vi/dQw4w9WgXcQ/hqdefault.jpg"},
+        )
+        assert thumb_resp.status_code == 200
+        assert thumb_resp.content == b"img"
+
+
+def test_create_runtime_app_lifespan_starts_cleanly(tmp_path, monkeypatch):
+    import main as main_module
+    from config import Settings
+
+    monkeypatch.setattr(
+        main_module,
+        "get_trending_tracks",
+        lambda limit=20: asyncio.sleep(0, result=[]),
+    )
+    settings = Settings(
+        bot_token="",
+        webapp_url="",
+        host="127.0.0.1",
+        port=8080,
+        db_path=tmp_path / "runtime.db",
+        log_level="INFO",
+    )
+    app = main_module.create_runtime_app(settings)
+    with TestClient(app) as client:
+        assert client.get("/health").json() == {"status": "ok"}
+        assert client.get("/api/health").json()["database"] == "ok"
+        assert client.get("/app/").status_code == 200

@@ -29,6 +29,9 @@ from .audio_service import (
     get_trending_tracks,
     get_wave_by_mood,
     get_wave_personalized,
+    is_audio_service_shutting_down,
+    request_audio_service_shutdown,
+    reset_audio_service_shutdown,
     search_tracks,
 )
 from .db import MAX_SEARCH_HISTORY, Database
@@ -40,6 +43,7 @@ logger = logging.getLogger(__name__)
 LifespanFactory = Callable[[FastAPI], AbstractAsyncContextManager[None]]
 
 ALLOWED_THUMB_SUFFIXES = (
+    "img.youtube.com",
     "ytimg.com",
     "dzcdn.net",
     "deezer.com",
@@ -52,7 +56,7 @@ class FavoriteCreate(BaseModel):
     """Payload for adding a track to favorites."""
 
     user_id: int | None = Field(default=None, gt=0)
-    track_id: str = Field(min_length=1, max_length=200)
+    track_id: str = Field(min_length=1, max_length=500)
     title: str = Field(min_length=1, max_length=300)
     artist: str = Field(default="", max_length=300)
     duration: int = Field(default=0, ge=0)
@@ -99,38 +103,6 @@ def _resolve_user_id(request: Request, fallback_user_id: int | None) -> int:
     return fallback_user_id
 
 
-class _SlidingWindowLimiter:
-    """Lightweight per-IP sliding-window rate limiter without external deps."""
-
-    def __init__(self, max_requests: int, window_seconds: float = 60.0) -> None:
-        self.max_requests = max_requests
-        self.window_seconds = window_seconds
-        self._hits: dict[str, deque[float]] = {}
-
-    def check(self, request: Request) -> None:
-        client = request.client.host if request.client else "unknown"
-        if client in {"testclient", "127.0.0.1", "::1"} and request.headers.get(
-            "x-test-rate-limit"
-        ) != "1":
-            return
-        now = time.monotonic()
-        bucket = self._hits.setdefault(client, deque())
-        cutoff = now - self.window_seconds
-        while bucket and bucket[0] < cutoff:
-            bucket.popleft()
-        if len(bucket) >= self.max_requests:
-            raise HTTPException(
-                status_code=429,
-                detail="Too many requests, please try again later",
-            )
-        bucket.append(now)
-
-
-_search_limiter = _SlidingWindowLimiter(max_requests=30, window_seconds=60.0)
-_wave_limiter = _SlidingWindowLimiter(max_requests=20, window_seconds=60.0)
-_stream_limiter = _SlidingWindowLimiter(max_requests=60, window_seconds=60.0)
-
-
 def _resolve_optional_user_id(
     request: Request, fallback_user_id: int | None
 ) -> int | None:
@@ -163,8 +135,17 @@ class _SlidingWindowLimiter:
         ) != "1":
             return
         now = time.monotonic()
-        bucket = self._hits.setdefault(client, deque())
         cutoff = now - self.window_seconds
+        if len(self._hits) > 512:
+            stale_clients = [
+                key
+                for key, times in self._hits.items()
+                if not times or times[-1] < cutoff
+            ]
+            for key in stale_clients:
+                self._hits.pop(key, None)
+
+        bucket = self._hits.setdefault(client, deque())
         while bucket and bucket[0] < cutoff:
             bucket.popleft()
         if len(bucket) >= self.max_requests:
@@ -237,15 +218,64 @@ async def _store_search_query(
     await database.add_search_history(user_id, query)
 
 
-async def _serve_audio_stream(track_id: str) -> FileResponse:
+async def _serve_audio_stream(
+    track_id: str, request: Request | None = None
+) -> Response:
     """Download/cache the track once and serve it via native FileResponse."""
     cleaned_track_id = str(track_id or "").strip()
     if not cleaned_track_id:
         raise HTTPException(status_code=422, detail="track_id is required")
 
+    if is_audio_service_shutting_down():
+        raise HTTPException(status_code=503, detail="Server is shutting down")
+
+    download_task = asyncio.create_task(
+        get_cached_audio_file(cleaned_track_id),
+        name=f"api-stream:{cleaned_track_id[:24]}",
+    )
+    disconnect_streak = 0
     try:
-        audio_path = await get_cached_audio_file(cleaned_track_id)
+        while not download_task.done():
+            await asyncio.wait({download_task}, timeout=0.5)
+            if download_task.done():
+                break
+            if is_audio_service_shutting_down():
+                download_task.cancel()
+                with contextlib.suppress(asyncio.CancelledError, Exception):
+                    await download_task
+                raise HTTPException(
+                    status_code=503, detail="Server is shutting down"
+                )
+            if request is not None:
+                disconnected = False
+                try:
+                    disconnected = await request.is_disconnected()
+                except Exception:
+                    disconnected = False
+                if disconnected:
+                    disconnect_streak += 1
+                    if disconnect_streak >= 2:
+                        download_task.cancel()
+                        with contextlib.suppress(
+                            asyncio.CancelledError, Exception
+                        ):
+                            await download_task
+                        logger.debug(
+                            "Client disconnected while caching stream %r",
+                            cleaned_track_id,
+                        )
+                        return Response(status_code=499)
+                else:
+                    disconnect_streak = 0
+
+        audio_path = await download_task
+    except HTTPException:
+        raise
     except AudioServiceError as exc:
+        if is_audio_service_shutting_down():
+            raise HTTPException(
+                status_code=503, detail="Server is shutting down"
+            ) from exc
         logger.warning("Stream resolution failed for %r: %s", cleaned_track_id, exc)
         raise HTTPException(status_code=502, detail=str(exc)) from exc
     except Exception as exc:
@@ -254,6 +284,11 @@ async def _serve_audio_stream(track_id: str) -> FileResponse:
             status_code=502,
             detail="Upstream audio server returned an error",
         ) from exc
+    finally:
+        if not download_task.done():
+            download_task.cancel()
+            with contextlib.suppress(BaseException):
+                await download_task
 
     if not audio_path.is_file() or audio_path.stat().st_size <= 0:
         raise HTTPException(status_code=502, detail="Audio file is empty")
@@ -283,6 +318,7 @@ def create_app(
 
     @asynccontextmanager
     async def default_lifespan(app: FastAPI) -> AsyncIterator[None]:
+        reset_audio_service_shutdown()
         database = Database(resolved_db_path)
         await database.connect()
         app.state.db = database
@@ -291,6 +327,7 @@ def create_app(
         try:
             yield
         finally:
+            request_audio_service_shutdown()
             warm_task.cancel()
             with contextlib.suppress(asyncio.CancelledError, Exception):
                 await warm_task
@@ -472,16 +509,16 @@ def create_app(
     async def stream_query(
         request: Request,
         track_id: Annotated[str, Query(min_length=1, max_length=500)],
-    ) -> FileResponse:
+    ) -> Response:
         """Stream track via query parameter (safe for colons, slashes and URLs)."""
         _stream_limiter.check(request)
-        return await _serve_audio_stream(track_id)
+        return await _serve_audio_stream(track_id, request=request)
 
     @app.get("/api/stream/{track_id:path}", tags=["music"])
-    async def stream_path(request: Request, track_id: str) -> FileResponse:
+    async def stream_path(request: Request, track_id: str) -> Response:
         """Backward-compatible path-based stream route."""
         _stream_limiter.check(request)
-        return await _serve_audio_stream(track_id)
+        return await _serve_audio_stream(track_id, request=request)
 
     # --------------------------------------------------------------- favorites
 

@@ -12,10 +12,10 @@
     href="https://fonts.googleapis.com/css2?family=Onest:wght@400;500;600;700;800&display=swap"
     rel="stylesheet"
   >
-  <link rel="stylesheet" href="./style.css?v=7">
+  <link rel="stylesheet" href="./style.css?v=8">
   <script src="https://telegram.org/js/telegram-web-app.js"></script>
   <script src="https://unpkg.com/lucide@0.468.0/dist/umd/lucide.min.js" defer></script>
-  <script src="./app.js?v=7" defer></script>
+  <script src="./app.js?v=9" defer></script>
 </head>
 <body>
   <div class="app-shell">
@@ -305,12 +305,13 @@
               <span class="empty-state__icon" aria-hidden="true">
                 <i data-lucide="heart"></i>
               </span>
-              <h3>Пока пусто</h3>
-              <p>
+              <h3 id="library-empty-title">Пока пусто</h3>
+              <p id="library-empty-text">
                 Нажимайте на сердечко в поиске или плеере — любимые треки появятся здесь.
               </p>
               <button
                 class="button"
+                id="library-empty-action"
                 type="button"
                 data-tab-target="search"
               >
@@ -458,6 +459,7 @@
       aria-modal="true"
       aria-label="Полноэкранный плеер"
       aria-hidden="true"
+      inert
     >
       <div class="full-player__backdrop" id="player-backdrop" aria-hidden="true"></div>
       <div class="full-player__scrim" aria-hidden="true"></div>

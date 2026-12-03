@@ -135,6 +135,15 @@ async def configure_menu_button(
     return True
 
 
+async def refresh_known_menu_buttons(bot: Bot, webapp_url: str) -> bool:
+    """Re-sync default and any previously configured per-chat menu buttons."""
+    ok = await configure_menu_button(bot, webapp_url)
+    for known_chat_id in list(_installed_menu_urls):
+        if known_chat_id is not None:
+            await configure_menu_button(bot, webapp_url, chat_id=known_chat_id)
+    return ok
+
+
 async def send_welcome(message: Message, webapp_url: str) -> None:
     """Send the welcome message and, when possible, the player button."""
     first_name = getattr(message.from_user, "first_name", None) or "друг"

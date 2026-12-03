@@ -2,6 +2,9 @@
   "use strict";
 
   const tg = window.Telegram?.WebApp;
+  const isIOS =
+    /iPad|iPhone|iPod/.test(navigator.userAgent || "") ||
+    (navigator.platform === "MacIntel" && navigator.maxTouchPoints > 1);
   const FALLBACK_USER_ID = 123456;
   const userId =
     Number(window.Telegram?.WebApp?.initDataUnsafe?.user?.id) ||
@@ -140,6 +143,9 @@
   const libraryList = document.getElementById("library-list");
   const libraryCount = document.getElementById("library-count");
   const libraryEmpty = document.getElementById("library-empty");
+  const libraryEmptyTitle = document.getElementById("library-empty-title");
+  const libraryEmptyText = document.getElementById("library-empty-text");
+  const libraryEmptyAction = document.getElementById("library-empty-action");
   const libraryViewFavorites = document.getElementById("library-view-favorites");
   const libraryViewPlaylists = document.getElementById("library-view-playlists");
   const libraryViewTracks = document.getElementById("library-view-playlist-tracks");
@@ -252,6 +258,10 @@
   let currentStreamRetries = 0;
   let consecutiveTrackErrors = 0;
   let retryAction = null;
+  let loadedTrackId = "";
+  let playToken = 0;
+  let audioUnlockUrl = "";
+  let audioUnlocked = false;
 
   PlayerState.volume = readStoredVolume();
   lastAudibleVolume = PlayerState.volume > 0 ? PlayerState.volume : DEFAULT_VOLUME;
@@ -453,6 +463,56 @@
     };
   }
 
+  function buildCloudPlayerStatePayload(state) {
+    const queue = Array.isArray(state.queue) ? state.queue : [];
+    const idx = state.currentIndex;
+
+    if (idx >= 0 && idx < queue.length) {
+      const start = Math.max(0, idx - 3);
+      const end = Math.min(queue.length, start + 7);
+      const adjustedStart = Math.max(0, end - 7);
+      const slicedPayload = JSON.stringify({
+        ...state,
+        queue: queue.slice(adjustedStart, end),
+        currentIndex: idx - adjustedStart,
+      });
+      if (new Blob([slicedPayload]).size <= 4096) {
+        return slicedPayload;
+      }
+
+      const singlePayload = JSON.stringify({
+        ...state,
+        queue: [queue[idx]],
+        currentIndex: 0,
+      });
+      if (new Blob([singlePayload]).size <= 4096) {
+        return singlePayload;
+      }
+      return null;
+    }
+
+    const slicedPayload = JSON.stringify({
+      ...state,
+      queue: queue.slice(0, 7),
+      currentIndex: -1,
+    });
+    if (new Blob([slicedPayload]).size <= 4096) {
+      return slicedPayload;
+    }
+
+    if (queue.length) {
+      const singlePayload = JSON.stringify({
+        ...state,
+        queue: [queue[0]],
+        currentIndex: -1,
+      });
+      if (new Blob([singlePayload]).size <= 4096) {
+        return singlePayload;
+      }
+    }
+    return null;
+  }
+
   function savePlayerState({ force = false, position = null } = {}) {
     if (!PlayerState.queue.length) {
       return;
@@ -465,7 +525,8 @@
     lastPlayerPersistAt = now;
 
     const value = position === null ? audio.currentTime : position;
-    const payload = JSON.stringify(capturePlayerState(value));
+    const state = capturePlayerState(value);
+    const payload = JSON.stringify(state);
 
     try {
       window.localStorage.setItem(PLAYER_STATE_STORAGE_KEY, payload);
@@ -474,10 +535,12 @@
     }
 
     try {
-      tg?.CloudStorage?.setItem?.(
-        PLAYER_STATE_STORAGE_KEY,
-        payload
-      );
+      if (typeof tg?.CloudStorage?.setItem === "function") {
+        const cloudPayload = buildCloudPlayerStatePayload(state);
+        if (cloudPayload) {
+          tg.CloudStorage.setItem(PLAYER_STATE_STORAGE_KEY, cloudPayload);
+        }
+      }
     } catch {
       // CloudStorage may be unavailable outside Telegram.
     }
@@ -611,14 +674,21 @@
     }
   }
 
+  let expandSyncTimer = null;
+
   function syncTelegramViewport() {
+    const root = document.documentElement.style;
+    const viewportH =
+      Number(tg?.viewportHeight) ||
+      Number(tg?.viewportStableHeight) ||
+      window.innerHeight;
+    if (Number.isFinite(viewportH) && viewportH > 0) {
+      root.setProperty("--tg-viewport-h", `${viewportH}px`);
+      root.setProperty("--tg-viewport-stable-h", `${viewportH}px`);
+    }
+
     if (!tg) {
       return;
-    }
-    const root = document.documentElement.style;
-    const stableH = Number(tg.viewportStableHeight);
-    if (Number.isFinite(stableH) && stableH > 0) {
-      root.setProperty("--tg-viewport-stable-h", `${stableH}px`);
     }
 
     const safe = tg.safeAreaInset;
@@ -640,6 +710,26 @@
         root.setProperty("--content-safe-bottom", `${Math.max(0, Number(contentSafe.bottom))}px`);
       }
     }
+  }
+
+  function ensureExpandedAndSync() {
+    if (tg && !tg.isExpanded) {
+      try {
+        tg.expand();
+      } catch {
+        // Ignore expand errors outside Telegram.
+      }
+    }
+    syncTelegramViewport();
+    updateTabIndicators();
+    if (expandSyncTimer !== null) {
+      window.clearTimeout(expandSyncTimer);
+    }
+    expandSyncTimer = window.setTimeout(() => {
+      expandSyncTimer = null;
+      syncTelegramViewport();
+      updateTabIndicators();
+    }, 250);
   }
 
   function handleTelegramBack() {
@@ -711,6 +801,7 @@
 
     if (!tg) {
       applyTheme();
+      syncTelegramViewport();
       return;
     }
 
@@ -721,16 +812,22 @@
       // The Mini App SDK may be loaded outside Telegram.
     }
 
+    try {
+      tg.disableVerticalSwipes?.();
+    } catch {
+      // Vertical swipe lock may be unsupported in older Telegram clients.
+    }
+
     applyTheme();
     syncTelegramViewport();
     if (typeof tg.onEvent === "function") {
       tg.onEvent("themeChanged", applyTheme);
-      tg.onEvent("viewportChanged", (event) => {
-        if (!event || event.isStateStable !== false) {
-          syncTelegramViewport();
-          updateTabIndicators();
-        }
+      tg.onEvent("viewportChanged", () => {
+        syncTelegramViewport();
+        updateTabIndicators();
       });
+      tg.onEvent("activated", ensureExpandedAndSync);
+      tg.onEvent("fullscreenChanged", ensureExpandedAndSync);
       tg.onEvent("safeAreaChanged", syncTelegramViewport);
       tg.onEvent("contentSafeAreaChanged", syncTelegramViewport);
     }
@@ -746,7 +843,7 @@
 
   let activeTab = "search";
 
-  function activateTab(name) {
+  function activateTab(name, { keepFocus = false, skipSearch = false } = {}) {
     if (searchHistoryHideTimer !== null) {
       window.clearTimeout(searchHistoryHideTimer);
       searchHistoryHideTimer = null;
@@ -754,7 +851,9 @@
     if (searchHistoryShown) {
       hideSearchHistory();
     }
-    searchInput?.blur();
+    if (!keepFocus) {
+      searchInput?.blur();
+    }
 
     activeTab = name;
     setSearchPlaceholder(name);
@@ -762,7 +861,7 @@
 
     if (name === "library") {
       libraryFilter = searchInput?.value ? searchInput.value : "";
-    } else if (name === "search") {
+    } else if (name === "search" && !skipSearch) {
       const query = searchInput?.value.trim() || "";
       if (!query) {
         restorePopular();
@@ -1263,6 +1362,9 @@
       applyLibraryFilter();
       return;
     }
+    if (activeTab === "wave" && searchInput.value.trim()) {
+      activateTab("search", { keepFocus: true, skipSearch: true });
+    }
     scheduleSearch();
   });
 
@@ -1278,6 +1380,9 @@
     if (activeTab === "library") {
       searchInput.blur();
       return;
+    }
+    if (activeTab === "wave") {
+      activateTab("search", { skipSearch: true });
     }
     const query = searchInput.value.trim();
     if (query) {
@@ -1467,6 +1572,9 @@
     searchInput.value = query;
     syncClearButton();
     hideSearchHistory();
+    if (activeTab === "wave") {
+      activateTab("search", { skipSearch: true });
+    }
     performSearch(query);
     haptic();
   });
@@ -1500,6 +1608,7 @@
 
   let waveMode = "mood";
   let waveVibe = WAVE_MOODS[0]?.vibe || "calm";
+  let activeWaveVibe = waveVibe;
   let waveRequestId = 0;
   let waveAbort = null;
   let queueSource = "catalog";
@@ -1703,8 +1812,9 @@
 
   function loadWaveMood() {
     waveSource = "mood";
+    activeWaveVibe = waveVibe;
     return runWave(
-      `/api/wave/mood?vibe=${encodeURIComponent(waveVibe)}&limit=${WAVE_LIMIT}`,
+      `/api/wave/mood?vibe=${encodeURIComponent(activeWaveVibe)}&limit=${WAVE_LIMIT}`,
       "mood"
     );
   }
@@ -1761,7 +1871,7 @@
         `/api/wave/personalized?limit=${WAVE_LIMIT}`
       );
     }
-    return `/api/wave/mood?vibe=${encodeURIComponent(waveVibe)}&limit=${WAVE_LIMIT}`;
+    return `/api/wave/mood?vibe=${encodeURIComponent(activeWaveVibe)}&limit=${WAVE_LIMIT}`;
   }
 
   function waveTrackIds() {
@@ -1866,7 +1976,7 @@
 
   window.addEventListener("resize", () => {
     setupMarquee();
-    updateTabIndicators();
+    ensureExpandedAndSync();
   });
   document.fonts?.ready?.then(() => {
     setupMarquee();
@@ -2055,7 +2165,30 @@
       libraryCount.textContent = pluralizeTracks(tracks.length);
     }
     if (libraryEmpty) {
-      libraryEmpty.hidden = tracks.length > 0;
+      const isEmpty = tracks.length === 0;
+      libraryEmpty.hidden = !isEmpty;
+      if (isEmpty && PlayerState.favorites.size > 0 && query) {
+        if (libraryEmptyTitle) {
+          libraryEmptyTitle.textContent = "Ничего не найдено";
+        }
+        if (libraryEmptyText) {
+          libraryEmptyText.textContent = "Попробуйте изменить запрос фильтра.";
+        }
+        if (libraryEmptyAction) {
+          libraryEmptyAction.hidden = true;
+        }
+      } else {
+        if (libraryEmptyTitle) {
+          libraryEmptyTitle.textContent = "Пока пусто";
+        }
+        if (libraryEmptyText) {
+          libraryEmptyText.textContent =
+            "Нажимайте на сердечко в поиске или плеере — любимые треки появятся здесь.";
+        }
+        if (libraryEmptyAction) {
+          libraryEmptyAction.hidden = false;
+        }
+      }
     }
   }
 
@@ -2064,6 +2197,7 @@
   let playlists = [];
   let playlistsLoaded = false;
   let playlistsLoading = false;
+  let playlistsPromise = null;
   let openPlaylistId = null;
   let openPlaylistTracks = [];
   let playlistMenuTrack = null;
@@ -2130,9 +2264,9 @@
     });
   });
 
-  async function loadPlaylists({ quiet = false } = {}) {
-    if (playlistsLoading) {
-      return;
+  function loadPlaylists({ quiet = false } = {}) {
+    if (playlistsPromise) {
+      return playlistsPromise;
     }
 
     playlistsLoading = true;
@@ -2140,28 +2274,33 @@
       playlistsList.setAttribute("aria-busy", "true");
     }
 
-    try {
-      const payload = await fetchJson(authenticatedUrl("/api/playlists"), {
-        timeoutMs: 12000,
-        retries: 1,
-      });
+    playlistsPromise = (async () => {
+      try {
+        const payload = await fetchJson(authenticatedUrl("/api/playlists"), {
+          timeoutMs: 12000,
+          retries: 1,
+        });
 
-      playlists = (Array.isArray(payload) ? payload : []).filter(
-        (playlist) => Number.isFinite(Number(playlist?.id))
-      );
-      playlistsLoaded = true;
-      renderPlaylists();
-    } catch (error) {
-      console.error("Playlists load failed:", error);
-      if (!quiet) {
+        playlists = (Array.isArray(payload) ? payload : []).filter(
+          (playlist) => Number.isFinite(Number(playlist?.id))
+        );
+        playlistsLoaded = true;
         renderPlaylists();
+      } catch (error) {
+        console.error("Playlists load failed:", error);
+        if (!quiet) {
+          renderPlaylists();
+        }
+      } finally {
+        playlistsLoading = false;
+        playlistsPromise = null;
+        if (playlistsList) {
+          playlistsList.setAttribute("aria-busy", "false");
+        }
       }
-    } finally {
-      playlistsLoading = false;
-      if (playlistsList) {
-        playlistsList.setAttribute("aria-busy", "false");
-      }
-    }
+    })();
+
+    return playlistsPromise;
   }
 
   function renderPlaylists(list = playlists) {
@@ -2240,7 +2379,7 @@
         title,
       }),
       timeoutMs: 12000,
-      retries: 1,
+      retries: 0,
     });
 
     playlists = [playlist, ...playlists];
@@ -2576,7 +2715,11 @@
     haptic();
 
     if (!playlistsLoaded) {
-      void loadPlaylists({ quiet: true }).then(renderPlaylistMenu);
+      void loadPlaylists({ quiet: true }).then(() => {
+        if (playlistMenu && !playlistMenu.hidden) {
+          renderPlaylistMenu();
+        }
+      });
     }
   }
 
@@ -2946,6 +3089,7 @@
   /* ---------- Track UI ---------- */
 
   const THUMB_PROXY_SUFFIXES = [
+    "img.youtube.com",
     "ytimg.com",
     "dzcdn.net",
     "deezer.com",
@@ -2974,10 +3118,15 @@
     return value;
   }
 
+  let coverReqCounter = 0;
+
   function applyCover(element, thumbnail) {
     if (!element) {
       return;
     }
+
+    const reqId = String(++coverReqCounter);
+    element.dataset.coverReqId = reqId;
 
     const isFullCover = element === playerCover;
     const proxied = thumbUrl(thumbnail);
@@ -2993,6 +3142,9 @@
 
     const probe = new Image();
     probe.onload = () => {
+      if (element.dataset.coverReqId !== reqId) {
+        return;
+      }
       const bg = `url("${String(proxied).replace(/"/g, "%22")}")`;
       element.style.backgroundImage = bg;
       element.classList.add("has-image");
@@ -3002,6 +3154,9 @@
       }
     };
     probe.onerror = () => {
+      if (element.dataset.coverReqId !== reqId) {
+        return;
+      }
       element.style.removeProperty("background-image");
       element.classList.remove("has-image");
       if (isFullCover && playerBackdrop) {
@@ -3065,9 +3220,11 @@
   }
 
   function hidePlayerDock() {
+    playToken += 1;
     if (activeStreamAbort) {
       activeStreamAbort.abort();
       activeStreamAbort = null;
+      activeStreamTrackId = "";
     }
     bgPausedByUser = true;
     bgStopKeepAlive();
@@ -3078,6 +3235,12 @@
     } catch {
       // Ignore pause errors.
     }
+    audio.muted = false;
+    audio.removeAttribute("src");
+    audio.load();
+    loadedTrackId = "";
+    bgReleaseCurrentBlob();
+    bgResetPrefetch();
 
     PlayerState.isPlaying = false;
     PlayerState.isBuffering = false;
@@ -3327,23 +3490,69 @@
     }
   }
 
+  function unlockAudioSync() {
+    if (audioUnlocked && !isIOS) {
+      return;
+    }
+    try {
+      if (!audioUnlockUrl) {
+        audioUnlockUrl = bgSilentWavUrl();
+      }
+      audio.muted = true;
+      audio.src = audioUnlockUrl;
+      const p = audio.play();
+      if (p && typeof p.then === "function") {
+        p.then(() => {
+          audioUnlocked = true;
+          if (!loadedTrackId) {
+            try {
+              audio.pause();
+            } catch {
+              // Ignore pause errors.
+            }
+          }
+        }).catch(() => {});
+      }
+    } catch {
+      // Best-effort iOS audio unlock.
+    }
+  }
+
   function handlePlaybackFailure(error) {
     if (error?.name === "AbortError") {
       return;
     }
     console.error("Playback failed:", error);
+    bgStopKeepAlive();
     setBuffering(false);
     PlayerState.isPlaying = false;
     renderPlayState();
     setMediaPlaybackState("paused");
+    if (error?.name === "NotAllowedError") {
+      setPlayerStatus("Нажмите Play");
+      return;
+    }
     setPlayerStatus("Не удалось воспроизвести");
   }
 
   let activeStreamAbort = null;
+  let activeStreamTrackId = "";
 
   async function playTrack(index, { resumePosition = 0, retryAttempt = 0 } = {}) {
     const track = PlayerState.queue[index];
     if (!track?.track_id) {
+      return;
+    }
+
+    if (
+      retryAttempt === 0 &&
+      activeStreamAbort &&
+      activeStreamTrackId === track.track_id
+    ) {
+      PlayerState.currentIndex = index;
+      markCurrentCard();
+      savePlayerState();
+      showPlayerDock();
       return;
     }
 
@@ -3354,7 +3563,21 @@
     if (activeStreamAbort) {
       activeStreamAbort.abort();
       activeStreamAbort = null;
+      activeStreamTrackId = "";
     }
+
+    const token = ++playToken;
+    try {
+      audio.pause();
+    } catch {
+      // Ignore pause errors.
+    }
+    audio.muted = false;
+    audio.removeAttribute("src");
+    audio.load();
+    loadedTrackId = "";
+    PlayerState.isPlaying = false;
+    renderPlayState();
 
     PlayerState.currentIndex = index;
     showPlayerDock();
@@ -3391,6 +3614,9 @@
       }
     }
 
+    // Разблокируем <audio> синхронно в рамках пользовательского клика до любых await (iOS WKWebView).
+    unlockAudioSync();
+
     // Этот трек уже качается предзагрузкой — дождёмся её, а не второго запроса.
     const inflight = bgInflightPrefetch(track.track_id);
     if (inflight) {
@@ -3399,7 +3625,7 @@
       } catch {
         // Упало — пойдём обычным путём ниже.
       }
-      if (PlayerState.currentIndex !== index) {
+      if (token !== playToken || PlayerState.currentIndex !== index) {
         return;
       }
       const blobUrl = bgTakePrefetch(track.track_id);
@@ -3413,6 +3639,7 @@
     const streamUrl = buildStreamUrl(track.track_id, retryAttempt);
     const controller = new AbortController();
     activeStreamAbort = controller;
+    activeStreamTrackId = track.track_id;
 
     try {
       // Прогреваем/дожидаемся скачивания трека в кэш на бэкенде обычным fetch,
@@ -3431,7 +3658,11 @@
         try { await probe.body?.cancel(); } catch { /* ignore */ }
       }
     } catch (err) {
-      if (err?.name === "AbortError" || PlayerState.currentIndex !== index) {
+      if (
+        err?.name === "AbortError" ||
+        token !== playToken ||
+        PlayerState.currentIndex !== index
+      ) {
         return;
       }
       handleAudioError();
@@ -3439,14 +3670,17 @@
     } finally {
       if (activeStreamAbort === controller) {
         activeStreamAbort = null;
+        activeStreamTrackId = "";
       }
     }
 
-    if (PlayerState.currentIndex !== index) {
+    if (token !== playToken || PlayerState.currentIndex !== index) {
       return;
     }
 
     bgReleaseCurrentBlob();
+    audio.muted = false;
+    loadedTrackId = track.track_id;
     audio.src = streamUrl;
     audio.load();
     audio.volume = PlayerState.volume;
@@ -3457,7 +3691,6 @@
     if (playPromise?.catch) {
       playPromise.catch(handlePlaybackFailure);
     }
-    bgEnsurePrefetch();
   }
 
   function replayCurrent() {
@@ -3484,10 +3717,38 @@
       return;
     }
 
-    if (!audio.src) {
-      const track = PlayerState.queue[PlayerState.currentIndex];
+    const currentTrack = PlayerState.queue[PlayerState.currentIndex];
+    if (
+      activeStreamAbort &&
+      currentTrack?.track_id &&
+      activeStreamTrackId === currentTrack.track_id
+    ) {
+      playToken += 1;
+      activeStreamAbort.abort();
+      activeStreamAbort = null;
+      activeStreamTrackId = "";
+      bgPausedByUser = true;
+      bgStopKeepAlive();
+      try {
+        audio.pause();
+      } catch {
+        // Ignore pause errors.
+      }
+      audio.muted = false;
+      audio.removeAttribute("src");
+      audio.load();
+      loadedTrackId = "";
+      setBuffering(false);
+      PlayerState.isPlaying = false;
+      renderPlayState();
+      setMediaPlaybackState("paused");
+      setPlayerStatus("Пауза");
+      return;
+    }
+
+    if (!audio.src || loadedTrackId !== currentTrack?.track_id) {
       const resumePosition =
-        pendingResume?.trackId === track?.track_id
+        pendingResume?.trackId === currentTrack?.track_id
           ? pendingResume.position
           : 0;
       pendingResume = null;
@@ -3532,12 +3793,47 @@
       return;
     }
 
+    if (
+      fromEnded &&
+      PlayerState.repeatMode === "none" &&
+      queueSource !== "wave" &&
+      (length <= 1 ||
+        (!PlayerState.isShuffle && PlayerState.currentIndex >= length - 1))
+    ) {
+      audio.pause();
+      bgStopKeepAlive();
+      PlayerState.isPlaying = false;
+      renderPlayState();
+      setMediaPlaybackState("paused");
+      return;
+    }
+
     // Индекс, выбранный заранее: совпадает с предзагруженным треком
     // (критично для shuffle и для игры на заблокированном экране).
     let next = bgPlannedNextIndex();
 
+    if (next < 0) {
+      if (fromEnded && PlayerState.repeatMode === "none" && queueSource !== "wave") {
+        audio.pause();
+        bgStopKeepAlive();
+        PlayerState.isPlaying = false;
+        renderPlayState();
+        setMediaPlaybackState("paused");
+        return;
+      }
+      next = 0;
+    }
+
     if (next >= length) {
       if (queueSource !== "wave") {
+        if (fromEnded && PlayerState.repeatMode === "none") {
+          audio.pause();
+          bgStopKeepAlive();
+          PlayerState.isPlaying = false;
+          renderPlayState();
+          setMediaPlaybackState("paused");
+          return;
+        }
         next = 0;
       } else {
         const reqId = waveRequestId;
@@ -3583,6 +3879,10 @@
   }
 
   function handleEnded() {
+    const currentTrackId = PlayerState.queue[PlayerState.currentIndex]?.track_id;
+    if (!loadedTrackId || loadedTrackId !== currentTrackId) {
+      return;
+    }
     if (!PlayerState.queue.length) {
       return;
     }
@@ -3598,6 +3898,7 @@
   function handleAudioError() {
     const mediaErr = audio.error;
     console.error("Audio element error:", mediaErr);
+    bgStopKeepAlive();
 
     const index = PlayerState.currentIndex;
     const track = PlayerState.queue[index];
@@ -3605,7 +3906,10 @@
       currentStreamRetries += 1;
       setPlayerStatus("Повторная загрузка трека…");
       window.setTimeout(() => {
-        if (PlayerState.currentIndex === index) {
+        if (
+          PlayerState.currentIndex === index &&
+          PlayerState.queue[index]?.track_id === track.track_id
+        ) {
           playTrack(index, { retryAttempt: currentStreamRetries });
         }
       }, 650);
@@ -3624,7 +3928,11 @@
       consecutiveTrackErrors < Math.min(3, PlayerState.queue.length)
     ) {
       window.setTimeout(() => {
-        if (!PlayerState.isPlaying && PlayerState.currentIndex === index) {
+        if (
+          !PlayerState.isPlaying &&
+          PlayerState.currentIndex === index &&
+          PlayerState.queue[index]?.track_id === track?.track_id
+        ) {
           void nextTrack();
         }
       }, 1200);
@@ -3637,31 +3945,41 @@
       return;
     }
 
-    queueSource = card.closest("#wave-list") ? "wave" : "catalog";
-
+    const container = card.closest(".track-list");
+    const nextSource = card.closest("#wave-list") ? "wave" : "catalog";
+    const previousSource = queueSource;
     const previousCurrentId =
       PlayerState.queue[PlayerState.currentIndex]?.track_id || "";
-    let index = PlayerState.queue.findIndex(
-      (track) => track.track_id === trackId
-    );
 
-    if (index === -1) {
-      const container = card.closest(".track-list");
-      const tracks = container
-        ? [...container.querySelectorAll(".track-card")]
-            .map(getTrackFromCard)
-            .filter((track) => track.track_id)
-        : [];
-
-      if (tracks.length) {
-        PlayerState.queue = tracks;
-        index = tracks.findIndex(
-          (track) => track.track_id === trackId
-        );
-      }
+    if (
+      previousCurrentId &&
+      previousCurrentId === trackId &&
+      previousSource === nextSource
+    ) {
+      haptic();
+      markUserPlaybackAction();
+      consecutiveTrackErrors = 0;
+      togglePlay();
+      return;
     }
 
-    if (index === -1) {
+    queueSource = nextSource;
+    if (nextSource !== "wave" && waveAppendAbort) {
+      waveAppendAbort.abort();
+      waveAppendAbort = null;
+    }
+
+    const tracks = container
+      ? [...container.querySelectorAll(".track-card")]
+          .map(getTrackFromCard)
+          .filter((track) => track.track_id)
+      : [];
+
+    let index = -1;
+    if (tracks.length) {
+      PlayerState.queue = tracks;
+      index = tracks.findIndex((track) => track.track_id === trackId);
+    } else {
       syncQueueFromCards();
       index = PlayerState.queue.findIndex(
         (track) => track.track_id === trackId
@@ -3675,12 +3993,7 @@
     haptic();
     markUserPlaybackAction();
     consecutiveTrackErrors = 0;
-    if (previousCurrentId && previousCurrentId === trackId) {
-      PlayerState.currentIndex = index;
-      togglePlay();
-    } else {
-      playTrack(index);
-    }
+    playTrack(index);
   }
 
   /* ---------- Background playback: предзагрузка следующего трека ---------- */
@@ -3758,13 +4071,22 @@
       return 0;
     }
     if (PlayerState.isShuffle) {
+      if (length <= 1 && PlayerState.repeatMode === "none" && queueSource !== "wave") {
+        return -1;
+      }
       return pickRandomIndex();
     }
     const next = PlayerState.currentIndex + 1;
     if (next < length) {
       return next;
     }
-    return queueSource === "wave" ? length : 0;
+    if (queueSource === "wave") {
+      return length;
+    }
+    if (PlayerState.repeatMode === "none") {
+      return -1;
+    }
+    return 0;
   }
 
   // Для nextTrack(): заранее выбранный индекс совпадает с предзагруженным треком.
@@ -3907,6 +4229,8 @@
   function bgStartBlobPlayback(track, blobUrl) {
     const previous = bgCurrentBlobUrl;
     bgCurrentBlobUrl = blobUrl;
+    audio.muted = false;
+    loadedTrackId = track.track_id;
     audio.src = blobUrl;
     audio.load();
     audio.volume = PlayerState.volume;
@@ -3947,7 +4271,7 @@
   }
 
   function bgStartKeepAlive() {
-    if (!BG_SILENT_KEEPALIVE) {
+    if (!BG_SILENT_KEEPALIVE || isIOS) {
       return;
     }
     try {
@@ -3974,6 +4298,9 @@
     if (!target) {
       return;
     }
+    if (target.closest(".track-card__like, .track-card__add")) {
+      return;
+    }
     if (target.closest("#mini-play, #play-btn")) {
       bgPausedByUser = !audio.paused;
       return;
@@ -3982,8 +4309,11 @@
     if (card) {
       const currentId =
         PlayerState.queue[PlayerState.currentIndex]?.track_id;
+      const nextSource = card.closest("#wave-list") ? "wave" : "catalog";
       bgPausedByUser =
-        card.dataset.trackId === currentId ? !audio.paused : false;
+        card.dataset.trackId === currentId && nextSource === queueSource
+          ? !audio.paused
+          : false;
       return;
     }
     if (
@@ -4031,6 +4361,9 @@
   }
 
   function handleMetadata() {
+    if (!loadedTrackId) {
+      return;
+    }
     updateTimeline();
     updatePositionState(undefined, audio.currentTime, true);
 
@@ -4188,7 +4521,12 @@
       play: () => {
         bgPausedByUser = false;
         markUserPlaybackAction();
-        if (PlayerState.currentIndex === -1 || !audio.src) {
+        const currentTrack = PlayerState.queue[PlayerState.currentIndex];
+        if (
+          PlayerState.currentIndex === -1 ||
+          !audio.src ||
+          loadedTrackId !== currentTrack?.track_id
+        ) {
           togglePlay();
         } else {
           audio.play()?.catch?.(handlePlaybackFailure);
@@ -4245,19 +4583,31 @@
   /* ---------- Audio element events ---------- */
 
   audio.addEventListener("loadstart", () => {
+    if (!loadedTrackId) {
+      return;
+    }
     setBuffering(true);
   });
 
   audio.addEventListener("waiting", () => {
+    if (!loadedTrackId) {
+      return;
+    }
     setBuffering(true);
   });
 
   audio.addEventListener("canplay", () => {
+    if (!loadedTrackId) {
+      return;
+    }
     setBuffering(false);
     consecutiveTrackErrors = 0;
   });
 
   audio.addEventListener("playing", () => {
+    if (!loadedTrackId) {
+      return;
+    }
     setBuffering(false);
     consecutiveTrackErrors = 0;
     PlayerState.isPlaying = true;
@@ -4268,6 +4618,9 @@
   });
 
   audio.addEventListener("play", () => {
+    if (!loadedTrackId) {
+      return;
+    }
     bgPausedByUser = false;
     bgStartKeepAlive();
     if (Math.abs(audio.volume - PlayerState.volume) > 0.001) {
@@ -4280,6 +4633,9 @@
   });
 
   audio.addEventListener("pause", () => {
+    if (!loadedTrackId) {
+      return;
+    }
     setBuffering(false);
     PlayerState.isPlaying = false;
     renderPlayState();
@@ -4293,6 +4649,10 @@
   });
 
   audio.addEventListener("timeupdate", () => {
+    const currentTrackId = PlayerState.queue[PlayerState.currentIndex]?.track_id;
+    if (!loadedTrackId || loadedTrackId !== currentTrackId) {
+      return;
+    }
     if (!isSeeking) {
       updateTimeline();
     }
@@ -4303,7 +4663,13 @@
   audio.addEventListener("loadedmetadata", handleMetadata);
   audio.addEventListener("durationchange", handleMetadata);
   audio.addEventListener("ended", handleEnded);
-  audio.addEventListener("error", handleAudioError);
+  audio.addEventListener("error", () => {
+    const currentTrackId = PlayerState.queue[PlayerState.currentIndex]?.track_id;
+    if (!loadedTrackId || loadedTrackId !== currentTrackId) {
+      return;
+    }
+    handleAudioError();
+  });
 
   audio.addEventListener("volumechange", () => {
     const value = clamp(PlayerState.volume, 0, 1);
@@ -4377,12 +4743,17 @@
       }
     });
 
-    function finishDrag() {
+    function finishDrag(event) {
       if (!dragging) {
         return;
       }
       dragging = false;
       fullPlayer.classList.remove("is-dragging");
+      if (event?.type === "pointercancel") {
+        fullPlayer.style.removeProperty("--drag-y");
+        deltaY = 0;
+        return;
+      }
       const elapsed = Math.max(1, Date.now() - startAt);
       const velocity = deltaY / elapsed;
       if (deltaY > 96 || (deltaY > 36 && velocity > 0.45)) {
@@ -4682,6 +5053,7 @@
       flushPlayerState();
       return;
     }
+    ensureExpandedAndSync();
     bgEnsurePrefetch();
     if (bgPausedByUser || PlayerState.currentIndex < 0) {
       return;
@@ -4690,7 +5062,13 @@
       void nextTrack({ fromEnded: true });
       return;
     }
-    if (bgPlayingWhenHidden && audio.paused && audio.src && !audio.error) {
+    if (
+      bgPlayingWhenHidden &&
+      audio.paused &&
+      audio.src &&
+      loadedTrackId === PlayerState.queue[PlayerState.currentIndex]?.track_id &&
+      !audio.error
+    ) {
       audio.play()?.catch?.(() => {});
     }
   });
@@ -4765,6 +5143,27 @@
     isSeeking = true;
   }
 
+  function previewSeek() {
+    if (!seekBar) {
+      return;
+    }
+    const value = Number(seekBar.value);
+    if (!Number.isFinite(value)) {
+      return;
+    }
+
+    if (currentTime) {
+      currentTime.textContent = formatTime(value);
+    }
+    if (miniProgress) {
+      const duration = getEffectiveDuration();
+      miniProgress.style.width = `${
+        duration > 0 ? Math.min(100, (value / duration) * 100) : 0
+      }%`;
+    }
+    paintRange(seekBar);
+  }
+
   function applySeek() {
     if (!seekBar) {
       return;
@@ -4778,36 +5177,35 @@
       audio.currentTime = clamp(value, 0, audio.duration);
     }
 
-    if (currentTime) {
-      currentTime.textContent = formatTime(value);
-    }
-    if (miniProgress) {
-      const duration = getEffectiveDuration();
-      miniProgress.style.width = `${
-        duration > 0 ? Math.min(100, (value / duration) * 100) : 0
-      }%`;
-    }
-    paintRange(seekBar);
+    previewSeek();
     updatePositionState(undefined, value, true);
   }
 
-  function endSeek() {
+  function endSeek({ restore = false } = {}) {
+    if (!isSeeking) {
+      return;
+    }
     isSeeking = false;
-    updateTimeline();
+    if (restore) {
+      updateTimeline();
+    }
   }
 
   seekBar?.addEventListener("pointerdown", beginSeek);
   seekBar?.addEventListener("input", () => {
     beginSeek();
-    applySeek();
+    previewSeek();
   });
   seekBar?.addEventListener("change", () => {
     applySeek();
-    endSeek();
+    isSeeking = false;
+    updateTimeline();
     haptic();
   });
-  seekBar?.addEventListener("pointerup", endSeek);
-  seekBar?.addEventListener("blur", endSeek);
+  seekBar?.addEventListener("pointerup", () => endSeek());
+  seekBar?.addEventListener("pointercancel", () => endSeek({ restore: true }));
+  seekBar?.addEventListener("blur", () => endSeek({ restore: true }));
+  window.addEventListener("pointerup", () => endSeek());
 
   /* ---------- Volume controls ---------- */
 
