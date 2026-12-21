@@ -334,7 +334,7 @@ def check_telegram_menu(chat_id: int | None = None) -> ActionResult:
 
         if button_type == "web_app" and url:
             pretty = f"{url} ({text!r})"
-            if url.endswith(expected_extension):
+            if urllib.parse.urlsplit(url).path.endswith(expected_extension):
                 pretty += " [tail OK]"
             else:
                 result.warn(f"Expected {pretty} to end with {expected_extension}")

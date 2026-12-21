@@ -12,15 +12,13 @@
     href="https://fonts.googleapis.com/css2?family=Onest:wght@400;500;600;700;800&display=swap"
     rel="stylesheet"
   >
-  <link rel="stylesheet" href="./style.css?v=8">
+  <link rel="stylesheet" href="./style.css">
   <script src="https://telegram.org/js/telegram-web-app.js"></script>
   <script src="https://unpkg.com/lucide@0.468.0/dist/umd/lucide.min.js" defer></script>
-  <script src="./app.js?v=9" defer></script>
+  <script src="./app.js" defer></script>
 </head>
 <body>
   <div class="app-shell">
-    <div class="ambient-canvas" aria-hidden="true"></div>
-
     <header class="topbar">
       <div class="topbar__inner">
         <div class="brand-strip">
@@ -74,44 +72,6 @@
           <div class="search-history__chips" id="search-history-chips"></div>
         </div>
 
-        <nav class="tabs tabs--primary" role="tablist" aria-label="Разделы">
-          <button
-            class="tab is-active"
-            id="tab-search"
-            type="button"
-            role="tab"
-            aria-selected="true"
-            aria-controls="panel-search"
-            data-tab="search"
-          >
-            <i data-lucide="search" aria-hidden="true"></i>
-            <span>Поиск</span>
-          </button>
-          <button
-            class="tab"
-            id="tab-wave"
-            type="button"
-            role="tab"
-            aria-selected="false"
-            aria-controls="panel-wave"
-            data-tab="wave"
-          >
-            <i data-lucide="audio-waveform" aria-hidden="true"></i>
-            <span>Волна</span>
-          </button>
-          <button
-            class="tab"
-            id="tab-library"
-            type="button"
-            role="tab"
-            aria-selected="false"
-            aria-controls="panel-library"
-            data-tab="library"
-          >
-            <i data-lucide="library" aria-hidden="true"></i>
-            <span>Коллекция</span>
-          </button>
-        </nav>
       </div>
     </header>
 
@@ -124,37 +84,42 @@
           aria-labelledby="tab-search"
           data-panel="search"
         >
-          <div class="hero-card" id="catalog-hero">
-            <div class="hero-card__glow" aria-hidden="true"></div>
-            <div class="hero-card__content">
-              <span class="hero-card__tag">Чарт дня</span>
-              <h1 class="hero-card__title">Громкие новинки и главные хиты</h1>
-              <p class="hero-card__subtitle">Мгновенный стрим без рекламы и фоновое воспроизведение</p>
-            </div>
-            <button
-              class="hero-card__play"
-              id="hero-play-btn"
-              type="button"
-              aria-label="Запустить популярное"
-            >
-              <i data-lucide="play" aria-hidden="true"></i>
-            </button>
-          </div>
-
           <div class="section-heading">
-            <h2 class="section-heading__title" id="search-title">Популярное</h2>
+            <h1 class="section-heading__title" id="search-title">Популярное</h1>
             <span class="section-heading__meta" id="search-count" aria-live="polite">
               Загрузка…
             </span>
+            <div id="catalog-hero">
+              <button id="hero-play-btn" class="listen-button" type="button" aria-label="Слушать популярное">
+                <i data-lucide="play" aria-hidden="true"></i>
+                <span>Слушать</span>
+              </button>
+            </div>
           </div>
 
           <div class="track-list" id="track-list" aria-busy="true"></div>
+
+          <div class="trending-more" id="trending-more" hidden>
+            <div class="trending-more__loader" id="trending-loader" hidden>
+              <span class="catalog-spinner__ring" aria-hidden="true"></span>
+              <span>Загружаем ещё треки…</span>
+            </div>
+            <button
+              class="button button--ghost trending-more__btn"
+              id="trending-more-btn"
+              type="button"
+              hidden
+            >
+              Показать ещё
+            </button>
+            <div class="trending-more__sentinel" id="trending-sentinel" aria-hidden="true"></div>
+          </div>
 
           <div class="empty-state" id="search-empty" hidden>
             <span class="empty-state__icon" aria-hidden="true">
               <i data-lucide="search-x"></i>
             </span>
-            <h3 id="search-empty-title">Ничего не найдено</h3>
+            <h2 id="search-empty-title">Ничего не найдено</h2>
             <p id="search-empty-text">
               Попробуйте изменить запрос или вставьте ссылку на трек.
             </p>
@@ -185,80 +150,98 @@
           </div>
 
           <div class="wave-stage" data-vibe="calm">
-            <div class="wave-stage__aura" aria-hidden="true"></div>
+            <button type="button" class="wave-summary" id="wave-summary" aria-expanded="true" aria-controls="wave-options" hidden>
+              <i data-lucide="audio-waveform" aria-hidden="true"></i>
+              <strong id="wave-current"></strong>
+              <span id="wave-edit">Изменить</span>
+              <i data-lucide="chevron-down" aria-hidden="true"></i>
+            </button>
+            <div id="wave-options">
+              <div class="wave-options__inner">
+                <svg class="waveform" viewBox="0 0 360 104" preserveAspectRatio="none" aria-hidden="true">
+                  <defs>
+                    <linearGradient id="wave-ink" gradientUnits="userSpaceOnUse" x2="180" spreadMethod="reflect">
+                      <stop stop-color="var(--vibe-color)" />
+                      <stop offset="1" stop-color="var(--vibe-color-2)" />
+                    </linearGradient>
+                  </defs>
+                  <g fill="none" stroke="url(#wave-ink)" stroke-linecap="round"></g>
+                </svg>
+                <div class="tabs wave-modes" role="tablist" aria-label="Режим волны">
+                  <button
+                    class="tab is-active"
+                    type="button"
+                    role="tab"
+                    aria-selected="true"
+                    data-wave-mode="mood"
+                  >
+                    <i data-lucide="sparkles" aria-hidden="true"></i>
+                    <span>По настроению</span>
+                  </button>
+                  <button
+                    class="tab"
+                    type="button"
+                    role="tab"
+                    aria-selected="false"
+                    data-wave-mode="personal"
+                  >
+                    <i data-lucide="heart-handshake" aria-hidden="true"></i>
+                    <span>По моим трекам</span>
+                  </button>
+                </div>
 
-            <div class="wave-orb" aria-hidden="true">
-              <span class="wave-orb__ring wave-orb__ring--outer"></span>
-              <span class="wave-orb__ring wave-orb__ring--inner"></span>
-              <span class="wave-orb__core">
-                <i data-lucide="audio-waveform"></i>
-              </span>
-            </div>
+                <div class="wave-mode-block" id="wave-mode-mood">
+                  <div class="wave-chips" id="wave-mood-chips"></div>
+                  <button
+                    class="button wave-start"
+                    id="wave-start-mood"
+                    type="button"
+                  >
+                    <i data-lucide="audio-waveform" aria-hidden="true"></i>
+                    <span>Запустить волну</span>
+                  </button>
+                </div>
 
-            <div class="tabs wave-modes" role="tablist" aria-label="Режим волны">
-              <button
-                class="tab is-active"
-                type="button"
-                role="tab"
-                aria-selected="true"
-                data-wave-mode="mood"
-              >
-                <i data-lucide="sparkles" aria-hidden="true"></i>
-                <span>По настроению</span>
-              </button>
-              <button
-                class="tab"
-                type="button"
-                role="tab"
-                aria-selected="false"
-                data-wave-mode="personal"
-              >
-                <i data-lucide="heart-handshake" aria-hidden="true"></i>
-                <span>По моим трекам</span>
-              </button>
-            </div>
-
-            <div class="wave-mode-block" id="wave-mode-mood">
-              <p class="wave-note">
-                Выберите вайб — соберём бесконечную ленту под ваше настроение.
-              </p>
-              <div class="wave-chips" id="wave-mood-chips"></div>
-              <button
-                class="button wave-start"
-                id="wave-start-mood"
-                type="button"
-              >
-                <i data-lucide="audio-waveform" aria-hidden="true"></i>
-                <span>Запустить волну</span>
-              </button>
-            </div>
-
-            <div class="wave-mode-block" id="wave-mode-personal" hidden>
-              <p class="wave-note">
-                Персональный микс на основе вашего избранного: любимые артисты
-                и похожие релизы. Если в библиотеке пусто — подхватим хиты.
-              </p>
-              <button
-                class="button wave-start"
-                id="wave-start-personal"
-                type="button"
-              >
-                <i data-lucide="sparkles" aria-hidden="true"></i>
-                <span>Собрать волну</span>
-              </button>
+                <div class="wave-mode-block" id="wave-mode-personal" hidden>
+                  <p class="wave-note">
+                    Подберём любимых исполнителей и похожую музыку по избранному и плейлистам.
+                    Если коллекция пуста, начнём с популярных треков.
+                  </p>
+                  <button
+                    class="button wave-start"
+                    id="wave-start-personal"
+                    type="button"
+                  >
+                    <i data-lucide="sparkles" aria-hidden="true"></i>
+                    <span>Собрать волну</span>
+                  </button>
+                </div>
+              </div>
             </div>
           </div>
 
-          <div class="track-list" id="wave-list"></div>
-
-          <div class="empty-state" id="wave-empty" hidden>
-            <span class="empty-state__icon" aria-hidden="true">
-              <i data-lucide="audio-waveform"></i>
-            </span>
+          <div class="empty-state" id="wave-empty" role="status" hidden>
             <h3 id="wave-empty-title">Волна не собрана</h3>
             <p id="wave-empty-text">
               Выберите настроение или включите «По моим трекам» — и запустите волну.
             </p>
+          </div>
+
+          <div class="track-list" id="wave-list"></div>
+          <div class="trending-more" id="wave-more" hidden>
+            <div class="trending-more__loader" id="wave-loader" hidden>
+              <span class="catalog-spinner__ring" aria-hidden="true"></span>
+              <span>Загружаем ещё треки…</span>
+            </div>
+            <button
+              class="button button--ghost trending-more__btn"
+              id="wave-more-btn"
+              type="button"
+              hidden
+            >
+              Показать ещё
+            </button>
+            <div class="trending-more__sentinel" id="wave-sentinel" aria-hidden="true"></div>
           </div>
         </section>
 
@@ -299,9 +282,39 @@
           </div>
 
           <div id="library-view-favorites">
+            <div class="favorites-toolbar" id="favorites-toolbar" hidden>
+              <div class="favorites-art" aria-hidden="true"><i data-lucide="heart"></i></div>
+              <div class="favorites-toolbar__text">
+                <strong>Любимые треки</strong>
+                <span class="favorites-toolbar__status" id="favorites-download-status">
+                  Сохраните коллекцию офлайн
+                </span>
+              </div>
+              <div class="favorites-toolbar__actions">
+                <button
+                  class="button button--compact"
+                  id="favorites-download-all"
+                  type="button"
+                >
+                  <i data-lucide="download" aria-hidden="true"></i>
+                  <span>Скачать все</span>
+                </button>
+                <button
+                  class="button button--compact button--ghost"
+                  id="favorites-download-zip"
+                  type="button"
+                  title="Скачать ZIP-архивом"
+                  hidden
+                >
+                  <i data-lucide="archive" aria-hidden="true"></i>
+                  <span>ZIP</span>
+                </button>
+              </div>
+            </div>
+
             <div class="track-list" id="library-list" aria-busy="true"></div>
 
-            <div class="empty-state empty-state--card" id="library-empty">
+            <div class="empty-state" id="library-empty">
               <span class="empty-state__icon" aria-hidden="true">
                 <i data-lucide="heart"></i>
               </span>
@@ -309,15 +322,7 @@
               <p id="library-empty-text">
                 Нажимайте на сердечко в поиске или плеере — любимые треки появятся здесь.
               </p>
-              <button
-                class="button"
-                id="library-empty-action"
-                type="button"
-                data-tab-target="search"
-              >
-                <i data-lucide="compass" aria-hidden="true"></i>
-                <span>Найти музыку</span>
-              </button>
+              <button class="button" id="library-empty-action" type="button">Найти музыку</button>
             </div>
           </div>
 
@@ -338,7 +343,7 @@
 
             <div class="playlists-list" id="playlists-list" aria-busy="true"></div>
 
-            <div class="empty-state empty-state--card" id="playlists-empty" hidden>
+            <div class="empty-state" id="playlists-empty" hidden>
               <span class="empty-state__icon" aria-hidden="true">
                 <i data-lucide="list-music"></i>
               </span>
@@ -346,6 +351,7 @@
               <p>
                 Соберите свои треки в подборки — они сохранятся в вашей библиотеке.
               </p>
+              <button type="button" id="playlists-retry" class="button button--ghost" hidden>Повторить</button>
             </div>
           </div>
 
@@ -374,14 +380,15 @@
 
             <div class="track-list" id="playlist-tracks-list"></div>
 
-            <div class="empty-state empty-state--card" id="playlist-tracks-empty" hidden>
+            <div class="empty-state" id="playlist-tracks-empty" hidden>
               <span class="empty-state__icon" aria-hidden="true">
                 <i data-lucide="music"></i>
               </span>
               <h3>Пустой плейлист</h3>
               <p>
-                Добавьте треки кнопкой добавления в списке или в полноэкранном плеере.
+                В меню «Ещё» рядом с треком выберите «Добавить в плейлист».
               </p>
+              <button type="button" id="tracks-retry" class="button button--ghost" hidden>Повторить</button>
             </div>
           </div>
         </section>
@@ -391,17 +398,7 @@
     <div class="player-dock" id="player-bar" hidden>
       <div class="player-dock__inner">
         <div class="mini-player-stage" id="mini-player-stage">
-          <div class="mini-player-hints" aria-hidden="true">
-            <span class="mini-player-hint mini-player-hint--collect">
-              <i data-lucide="heart"></i>
-              <span>В коллекцию</span>
-            </span>
-            <span class="mini-player-hint mini-player-hint--skip">
-              <span>Следующий</span>
-              <i data-lucide="skip-forward"></i>
-            </span>
-          </div>
-
+          <div class="gesture-hint" id="gesture-hint" aria-hidden="true"></div>
           <div class="mini-player" id="mini-player">
             <div class="mini-player__progress" aria-hidden="true">
               <span></span>
@@ -452,6 +449,47 @@
       </div>
     </div>
 
+    <div class="bottom-nav">
+      <nav class="tabs tabs--primary" role="tablist" aria-label="Разделы">
+        <button
+          class="tab is-active"
+          id="tab-search"
+          type="button"
+          role="tab"
+          aria-selected="true"
+          aria-controls="panel-search"
+          data-tab="search"
+        >
+          <i data-lucide="search" aria-hidden="true"></i>
+          <span>Поиск</span>
+        </button>
+        <button
+          class="tab"
+          id="tab-wave"
+          type="button"
+          role="tab"
+          aria-selected="false"
+          aria-controls="panel-wave"
+          data-tab="wave"
+        >
+          <i data-lucide="audio-waveform" aria-hidden="true"></i>
+          <span>Волна</span>
+        </button>
+        <button
+          class="tab"
+          id="tab-library"
+          type="button"
+          role="tab"
+          aria-selected="false"
+          aria-controls="panel-library"
+          data-tab="library"
+        >
+          <i data-lucide="library" aria-hidden="true"></i>
+          <span>Коллекция</span>
+        </button>
+      </nav>
+    </div>
+
     <section
       class="full-player"
       id="full-player"
@@ -468,20 +506,31 @@
         <div class="full-player__grabber" aria-hidden="true"><span></span></div>
 
         <header class="full-player__header">
-          <button
-            class="icon-button icon-button--soft"
-            id="collapse-player"
-            type="button"
-            aria-label="Свернуть плеер"
-          >
-            <i data-lucide="chevron-down"></i>
-          </button>
+          <div class="full-player__left">
+            <button
+              class="icon-button icon-button--soft"
+              id="collapse-player"
+              type="button"
+              aria-label="Свернуть плеер"
+            >
+              <i data-lucide="chevron-down"></i>
+            </button>
+
+            <button
+              class="icon-button icon-button--soft"
+              id="full-download"
+              type="button"
+              aria-label="Скачать трек"
+            >
+              <i data-lucide="download"></i>
+            </button>
+          </div>
 
           <div class="full-player__status">
             <span class="eq-bars eq-bars--header" aria-hidden="true">
               <span></span><span></span><span></span>
             </span>
-            <span class="full-player__eyebrow" id="player-eyebrow">
+            <span class="full-player__eyebrow" id="player-eyebrow" role="status">
               Сейчас играет
             </span>
           </div>
@@ -527,6 +576,7 @@
         </div>
 
         <div class="timeline">
+          <output id="seek-preview" for="seek-bar" aria-hidden="true" hidden></output>
           <input
             class="range range--seek"
             id="seek-bar"
@@ -617,6 +667,23 @@
       </div>
     </section>
 
+    <section class="playlist-menu" id="action-menu" role="dialog" aria-modal="true" aria-labelledby="action-title" hidden>
+      <div class="playlist-menu__backdrop" data-dismiss></div>
+      <div class="playlist-menu__sheet">
+        <div class="sheet-grabber" aria-hidden="true"><span></span></div>
+        <header class="playlist-menu__header">
+          <div class="action-meta">
+            <strong id="action-title"></strong>
+            <span id="action-subtitle"></span>
+          </div>
+          <button type="button" class="icon-button" data-dismiss aria-label="Закрыть">
+            <i data-lucide="x" aria-hidden="true"></i>
+          </button>
+        </header>
+        <div id="action-items"></div>
+      </div>
+    </section>
+
     <section
       class="playlist-menu"
       id="playlist-menu"
@@ -702,6 +769,7 @@
         </div>
       </form>
     </section>
+    <div class="app-toast" id="app-toast" role="status" aria-live="polite" hidden></div>
   </div>
 </body>
 </html>

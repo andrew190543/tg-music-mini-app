@@ -6,6 +6,7 @@ from aiogram.enums import ParseMode
 from aiogram.types import MenuButtonWebApp
 
 import main
+from backend.frontend import load_frontend
 from bot.handlers import (
     build_menu_button,
     build_player_keyboard,
@@ -48,6 +49,11 @@ def fresh_menu_button_cache():
     reset_menu_button_cache()
 
 
+def player_url(base="https://example.com"):
+    revision, _ = load_frontend()
+    return f"{base}/app/?v={revision}"
+
+
 @pytest.mark.parametrize(
     ("raw", "expected"),
     [
@@ -61,7 +67,8 @@ def fresh_menu_button_cache():
     ],
 )
 def test_player_url_appends_app_suffix(raw, expected):
-    assert build_player_url(raw) == expected
+    revision, _ = load_frontend()
+    assert build_player_url(raw) == (f"{expected}?v={revision}" if expected else None)
 
 
 def test_player_keyboard_requires_https():
@@ -72,10 +79,10 @@ def test_player_keyboard_requires_https():
     assert keyboard is not None
     button = keyboard.inline_keyboard[0][0]
     assert button.text == "🎧 Открыть плеер"
-    assert button.web_app.url == "https://example.com/app/"
+    assert button.web_app.url == player_url()
 
     keyboard = build_player_keyboard("https://example.com/app")
-    assert keyboard.inline_keyboard[0][0].web_app.url == "https://example.com/app/"
+    assert keyboard.inline_keyboard[0][0].web_app.url == player_url()
 
 
 def test_menu_button_uses_webapp_url():
@@ -85,7 +92,7 @@ def test_menu_button_uses_webapp_url():
     menu_button = build_menu_button("https://example.com")
     assert isinstance(menu_button, MenuButtonWebApp)
     assert menu_button.text == "Плеер"
-    assert menu_button.web_app.url == "https://example.com/app/"
+    assert menu_button.web_app.url == player_url()
 
 
 @pytest.mark.asyncio
@@ -96,7 +103,7 @@ async def test_configure_menu_button_installs_webapp_button():
 
     assert installed is True
     assert isinstance(bot.menu_button, MenuButtonWebApp)
-    assert bot.menu_button.web_app.url == "https://example.com/app/"
+    assert bot.menu_button.web_app.url == player_url()
 
 
 @pytest.mark.asyncio
@@ -141,7 +148,7 @@ async def test_changed_url_is_installed_again():
     await configure_menu_button(bot, "https://new.example")
 
     assert len(bot.calls) == 2
-    assert bot.menu_button.web_app.url == "https://new.example/app/"
+    assert bot.menu_button.web_app.url == player_url("https://new.example")
 
 
 @pytest.mark.asyncio
@@ -166,7 +173,7 @@ async def test_cache_is_per_chat_scope():
 
     assert len(bot.calls) == 2
     assert bot.calls[1] == (bot.calls[1][0], 42)
-    assert bot.menu_button.web_app.url == "https://example.com/app/"
+    assert bot.menu_button.web_app.url == player_url()
 
 
 @pytest.mark.asyncio
@@ -217,6 +224,17 @@ async def test_create_bot_configures_http_proxy_session():
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("scheme", ["socks5", "socks5h"])
+async def test_create_bot_keeps_socks_proxy_instead_of_falling_back_to_direct(scheme):
+    endpoint = "127.0.0.1:10808"
+    bot = main.create_bot("123456:test-token", proxy_url=f"{scheme}://{endpoint}")
+    try:
+        assert bot.session.proxy == f"socks5://{endpoint}"
+    finally:
+        await bot.session.close()
+
+
+@pytest.mark.asyncio
 async def test_create_bot_skips_proxy_when_disabled():
     bot = main.create_bot("123456:test-token", proxy_url="none")
     try:
@@ -237,6 +255,24 @@ async def test_refresh_known_menu_buttons_updates_default_and_chat_scopes():
     assert ok is True
     assert len(bot.calls) == 4
     assert bot.calls[2][1] is None
-    assert bot.calls[2][0].web_app.url == "https://new.example/app/"
+    assert bot.calls[2][0].web_app.url == player_url("https://new.example")
     assert bot.calls[3][1] == 42
-    assert bot.calls[3][0].web_app.url == "https://new.example/app/"
+    assert bot.calls[3][0].web_app.url == player_url("https://new.example")
+
+
+@pytest.mark.asyncio
+async def test_frontend_edit_updates_both_player_buttons(tmp_path, monkeypatch):
+    for name in ("index.html", "style.css", "app.js"):
+        (tmp_path / name).write_text(name, encoding="utf-8")
+    monkeypatch.setattr("bot.handlers.load_frontend", lambda: load_frontend(tmp_path))
+    bot = FakeBot()
+    base = "https://example.com"
+    await configure_menu_button(bot, base, chat_id=42)
+    old_url = bot.menu_button.web_app.url
+    (tmp_path / "style.css").write_text("body { color: red }", encoding="utf-8")
+    await configure_menu_button(bot, base, chat_id=42)
+    await configure_menu_button(bot, base, chat_id=42)
+    assert len(bot.calls) == 2
+    assert bot.menu_button.web_app.url != old_url
+    keyboard = build_player_keyboard(base)
+    assert keyboard.inline_keyboard[0][0].web_app.url == bot.menu_button.web_app.url

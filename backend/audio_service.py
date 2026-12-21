@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import asyncio
-from collections import OrderedDict
+from collections import OrderedDict, deque
 from collections.abc import AsyncIterator, Callable, Iterable, Mapping
 from concurrent.futures import ThreadPoolExecutor
 import contextlib
@@ -21,12 +21,13 @@ import os
 from pathlib import Path
 import random
 import re
+import shutil
 import socket
 import tempfile
 import threading
 import time
 from typing import Any, Generic, TypeVar
-from urllib.parse import quote, urljoin, urlsplit, urlunsplit
+from urllib.parse import parse_qs, quote, urljoin, urlsplit, urlunsplit
 import uuid
 import weakref
 
@@ -36,7 +37,6 @@ import yt_dlp
 
 import config as _app_config
 from config import (
-    get_ytmusic_chart_country,
     get_ytmusic_language,
     read_explicit_proxy_env,
 )
@@ -75,21 +75,28 @@ YTMUSIC_CONCURRENCY_LIMIT = 6
 FILE_IO_WORKERS = 4
 DEEZER_CONCURRENCY_LIMIT = 6
 THUMB_CONCURRENCY_LIMIT = 8
+FFMPEG_EXPORT_CONCURRENCY_LIMIT = 2
+FFMPEG_EXPORT_TIMEOUT_SECONDS = 90.0
 
-YTMUSIC_CHART_FALLBACK_COUNTRY = "ZZ"
+YTMUSIC_GLOBAL_CHART = "ZZ"
 YTMUSIC_WAVE_REGIONS_DEFAULT: tuple[str, ...] = ("RU", "BY", "US")
-YTMUSIC_MOOD_CATEGORIES_TTL_SECONDS = 6 * 60 * 60
+YTMUSIC_MOOD_CATEGORIES_TTL_SECONDS = 12 * 60 * 60
+YTMUSIC_MOOD_PLAYLIST_IDS_TTL_SECONDS = 12 * 60 * 60
+YTMUSIC_MOOD_PLAYLIST_TRACKS_TTL_SECONDS = 90 * 60
 
 TRENDING_MIN_TRACK_SECONDS = 90
 TRENDING_MAX_TRACK_SECONDS = 360
 TRENDING_CACHE_TTL_SECONDS = 30 * 60
 TRENDING_CACHE_POOL_SIZE = 30
+TRENDING_DEEP_POOL_SIZE = 120
+TRENDING_MAX_POOL_SIZE = 300
 TRENDING_ROTATE_INTERVAL_SECONDS = 30 * 60
 TRENDING_CHART_TIMEOUT_SECONDS = 18.0
 TRENDING_DEEZER_CHART_TIMEOUT_SECONDS = 12.0
 TRENDING_COLD_WAIT_SECONDS = 25.0
 TRENDING_EMPTY_RETRY_COOLDOWN_SECONDS = 15.0
-TRENDING_SNAPSHOT_FILENAME = "trending_snapshot.json"
+TRENDING_SNAPSHOT_FILENAME = "trending_global_ru_v2.json"
+TRENDING_DEEP_SNAPSHOT_FILENAME = "trending_global_ru_deep_v2.json"
 
 DEEZER_YT_DURATION_TOLERANCE_SECONDS = 20
 
@@ -101,6 +108,14 @@ TRENDING_CACHE: dict[str, Any] = {
     "target_limit": 0,
 }
 TRENDING_REFRESH_TASK: asyncio.Task[list[dict[str, Any]]] | None = None
+
+TRENDING_DEEP_CACHE: dict[str, Any] = {
+    "tracks": [],
+    "updated_at": 0.0,
+    "empty_at": 0.0,
+    "exhausted": False,
+}
+TRENDING_DEEP_REFRESH_TASK: asyncio.Task[list[dict[str, Any]]] | None = None
 
 TITLE_EXCLUDE_RE = re.compile(
     r"(?:\(\s*live\s*\)|\[\s*live\s*\])"
@@ -305,6 +320,9 @@ _loop_sync_lock = threading.Lock()
 _trending_cache_locks: weakref.WeakKeyDictionary[
     asyncio.AbstractEventLoop, asyncio.Lock
 ] = weakref.WeakKeyDictionary()
+_trending_deep_cache_locks: weakref.WeakKeyDictionary[
+    asyncio.AbstractEventLoop, asyncio.Lock
+] = weakref.WeakKeyDictionary()
 _stream_client_locks: weakref.WeakKeyDictionary[
     asyncio.AbstractEventLoop, asyncio.Lock
 ] = weakref.WeakKeyDictionary()
@@ -322,6 +340,9 @@ _deezer_semaphores: weakref.WeakKeyDictionary[
     asyncio.AbstractEventLoop, asyncio.Semaphore
 ] = weakref.WeakKeyDictionary()
 _thumb_semaphores: weakref.WeakKeyDictionary[
+    asyncio.AbstractEventLoop, asyncio.Semaphore
+] = weakref.WeakKeyDictionary()
+_ffmpeg_export_semaphores: weakref.WeakKeyDictionary[
     asyncio.AbstractEventLoop, asyncio.Semaphore
 ] = weakref.WeakKeyDictionary()
 
@@ -422,6 +443,7 @@ def request_audio_service_shutdown() -> None:
         _cancel_task_from_any_thread(thumb_task)
 
     _cancel_task_from_any_thread(TRENDING_REFRESH_TASK)
+    _cancel_task_from_any_thread(TRENDING_DEEP_REFRESH_TASK)
 
     if contended:
         try:
@@ -465,6 +487,16 @@ def _get_trending_cache_lock() -> asyncio.Lock:
             lock = asyncio.Lock()
             _trending_cache_locks[loop] = lock
         TRENDING_CACHE_LOCK = lock
+        return lock
+
+
+def _get_trending_deep_cache_lock() -> asyncio.Lock:
+    loop = asyncio.get_running_loop()
+    with _loop_sync_lock:
+        lock = _trending_deep_cache_locks.get(loop)
+        if lock is None:
+            lock = asyncio.Lock()
+            _trending_deep_cache_locks[loop] = lock
         return lock
 
 
@@ -1360,10 +1392,6 @@ def _new_ytmusic_session(proxy: str | None) -> Any:
 
 def _get_ytmusic_language() -> str:
     return get_ytmusic_language()
-
-
-def _get_ytmusic_chart_country() -> str:
-    return get_ytmusic_chart_country()
 
 
 def _read_config_env_value(key: str) -> str:
@@ -2303,6 +2331,27 @@ async def close_stream_client() -> None:
 # ------------------------------------------------------ metadata & formatting
 
 
+def _result_limit(limit: int, *, default: int) -> int:
+    try:
+        value = int(limit)
+    except (TypeError, ValueError):
+        value = default
+    return max(1, min(value, MAX_SEARCH_RESULTS))
+
+
+def _catalog_track(
+    track: Mapping[str, Any], track_id: str, *, title: str | None = None
+) -> dict[str, Any]:
+    """Expose the same track fields for charts and wave selections."""
+    return {
+        "track_id": track_id,
+        "title": title if title is not None else str(track.get("title") or "").strip(),
+        "artist": str(track.get("artist") or "").strip(),
+        "duration": _coerce_duration(track.get("duration")),
+        "thumbnail": _normalize_thumbnail_url(str(track.get("thumbnail") or "").strip()),
+    }
+
+
 _TOPIC_SUFFIX_RE = re.compile(r"\s*-\s*Topic\s*$", re.IGNORECASE)
 
 
@@ -2417,6 +2466,7 @@ def _ytmusic_item_to_track(
     min_seconds: int = MIN_TRACK_SECONDS,
     max_seconds: int = MAX_TRACK_SECONDS,
     allow_missing_duration: bool = False,
+    for_search: bool = False,
 ) -> dict[str, Any] | None:
     if (
         item.get("podcast")
@@ -2427,7 +2477,7 @@ def _ytmusic_item_to_track(
     title = str(item.get("title") or "").strip()
     if not video_id or not title:
         return None
-    if TITLE_EXCLUDE_RE.search(title):
+    if not for_search and TITLE_EXCLUDE_RE.search(title):
         return None
 
     duration = _parse_ytmusic_duration(item)
@@ -2459,10 +2509,13 @@ def _deezer_item_to_track(
     *,
     min_seconds: int = MIN_TRACK_SECONDS,
     max_seconds: int = MAX_TRACK_SECONDS,
+    for_search: bool = False,
 ) -> dict[str, Any] | None:
     deezer_id = item.get("id")
     title = str(item.get("title") or "").strip()
-    if not deezer_id or not title or TITLE_EXCLUDE_RE.search(title):
+    if not deezer_id or not title:
+        return None
+    if not for_search and TITLE_EXCLUDE_RE.search(title):
         return None
     artist_obj = item.get("artist")
     artist = (
@@ -2511,12 +2564,14 @@ def _entry_duration(entry: Mapping[str, Any]) -> int | None:
     return seconds if seconds > 0 else None
 
 
-def _is_music_track(entry: Mapping[str, Any]) -> bool:
+def _is_music_track(entry: Mapping[str, Any], *, for_search: bool = False) -> bool:
     if entry.get("live_status") == "is_live" or entry.get("is_live"):
         return False
 
     title = str(entry.get("title") or "").strip()
-    if TITLE_EXCLUDE_RE.search(title):
+    if TITLE_EXCLUDE_RE.search(title) and not (
+        for_search and _detect_track_variants(title)
+    ):
         return False
 
     duration = _entry_duration(entry)
@@ -2563,7 +2618,8 @@ _SEARCH_VARIANT_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     (
         "cover",
         re.compile(
-            r"\b(?:cover|tribute|кавер)\b",
+            r"\b(?:covers?|tribute|remake|remaking|кавер|пародия|"
+            r"in the style of|made popular by)\b",
             re.IGNORECASE,
         ),
     ),
@@ -2572,7 +2628,7 @@ _SEARCH_VARIANT_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
         re.compile(
             r"\b(?:slowed|sped\s*up|speed\s*up|nightcore|daycore|reverb|"
             r"8d(?:\s+audio)?|bass\s*boost(?:ed)?|pitched|chopped|screwed|"
-            r"замедлен\w*|ускорен\w*|реверб)\b",
+            r"замедлен\w*|ускорен\w*|реверб|слоу[вд]\w*|спидап)\b",
             re.IGNORECASE,
         ),
     ),
@@ -2587,7 +2643,7 @@ _SEARCH_VARIANT_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     (
         "acoustic",
         re.compile(
-            r"\b(?:acoustic|piano\s+version|orchestral\s+version|"
+            r"\b(?:acoustic|piano\s+(?:version|arrangement)|orchestral\s+version|"
             r"акустич\w*|акустик\w*)\b",
             re.IGNORECASE,
         ),
@@ -2600,6 +2656,14 @@ _SEARCH_VARIANT_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
         ),
     ),
 )
+
+
+_SEARCH_FEAT_RE = re.compile(
+    r"\s*[\[(]\s*(?:feat(?:uring)?|ft)\.?\s+[^\])]*[\])]"
+    r"|\s+(?:feat(?:uring)?|ft)\.?\s+.+$",
+    re.IGNORECASE,
+)
+_SEARCH_KARAOKE_ARTIST_RE = re.compile(r"\b(?:karaoke|караоке)\b", re.IGNORECASE)
 
 
 def _normalize_search_text(text: Any) -> str:
@@ -2618,6 +2682,23 @@ def _detect_track_variants(text: Any) -> set[str]:
         if pattern.search(raw):
             matched.add(name)
     return matched
+
+
+def _search_track_variants(track: Mapping[str, Any]) -> set[str]:
+    variants = _detect_track_variants(track.get("title"))
+    if _SEARCH_KARAOKE_ARTIST_RE.search(str(track.get("artist") or "")):
+        variants.add("instrumental")
+    return variants
+
+
+def _main_search_title(title: str) -> str:
+    """Compare version and guest credits separately without changing display text."""
+    title = _SEARCH_FEAT_RE.sub("", title)
+    return re.sub(
+        r"\s*[\[(]([^\])]+)[\])]",
+        lambda m: "" if _detect_track_variants(m[1]) else m[0],
+        title,
+    ).strip()
 
 
 def _strip_search_noise(text: Any) -> str:
@@ -2658,6 +2739,11 @@ def _token_overlap_score(
     return score / float(len(query_tokens))
 
 
+def _title_without_artist(title: str) -> str:
+    """yt-dlp and video titles can include an 'Artist - Title' prefix."""
+    return re.split(r"\s+[-–—]\s+", title, maxsplit=1)[-1]
+
+
 def _score_search_track(
     track: Mapping[str, Any],
     *,
@@ -2674,23 +2760,21 @@ def _score_search_track(
 
     title_norm = _normalize_search_text(clean_title)
     artist_norm = _normalize_search_text(clean_artist)
-    combined_norm = " ".join(part for part in (artist_norm, title_norm) if part)
-    reversed_norm = " ".join(part for part in (title_norm, artist_norm) if part)
-
-    # Also evaluate split "Artist - Title" when yt-dlp embeds artist inside title
+    # Keep guest credits searchable, but also compare the main artist and song.
+    main_artist = _normalize_search_text(clean_artist.split(",", 1)[0])
+    main_title = _normalize_search_text(_main_search_title(clean_title))
+    combined_norm = f"{artist_norm} {title_norm}".strip()
+    reversed_norm = f"{title_norm} {artist_norm}".strip()
     parsed_title_norm = title_norm
-    if " - " in clean_title or " – " in clean_title or " — " in clean_title:
-        parts = re.split(r"\s+[-–—]\s+", clean_title, maxsplit=1)
-        if len(parts) == 2 and parts[1].strip():
-            right_norm = _normalize_search_text(parts[1])
-            if right_norm:
-                parsed_title_norm = right_norm
+    if any(separator in clean_title for separator in (" - ", " – ", " — ")):
+        parsed_title = _title_without_artist(clean_title)
+        parsed_title_norm = _normalize_search_text(parsed_title) or title_norm
 
-    title_tokens = set(title_norm.split()) if title_norm else set()
-    artist_tokens = set(artist_norm.split()) if artist_norm else set()
+    title_tokens = set(title_norm.split())
+    artist_tokens = set(artist_norm.split())
     combined_tokens = title_tokens | artist_tokens
 
-    # 1. Word coverage across title + artist (main signal pushing unrelated tracks down)
+    # Word coverage across the title and artist pushes unrelated tracks down.
     token_recall = _token_overlap_score(query_tokens, combined_tokens)
     title_recall = _token_overlap_score(query_tokens, title_tokens)
     artist_recall = _token_overlap_score(query_tokens, artist_tokens)
@@ -2700,25 +2784,31 @@ def _score_search_track(
     if len(query_tokens) >= 2 and title_recall > 0.0 and artist_recall > 0.0:
         score += 0.8
 
-    # 2. Exact / substring / sequence similarity to the user query
+    # Compare complete phrases, with and without credits, in both orders.
     candidate_strings = [
         s
         for s in (
             title_norm,
             parsed_title_norm,
+            main_title,
             artist_norm,
             combined_norm,
             reversed_norm,
+            f"{main_artist} {main_title}".strip(),
+            f"{main_title} {main_artist}".strip(),
         )
         if s
     ]
     if query_norm:
-        if query_norm == title_norm or query_norm == parsed_title_norm:
-            score += 1.8
-        elif query_norm == combined_norm or query_norm == reversed_norm:
+        if query_norm in candidate_strings:
+            score += 2.2
+        elif len(main_title) >= 4 and (
+            query_norm.endswith(f" {main_title}")
+            or query_norm.startswith(f"{main_title} ")
+        ):
+            # A different performance of the exact song is still more useful
+            # than a long title that happens to mention the whole query.
             score += 2.0
-        elif query_norm == artist_norm:
-            score += 1.0
         elif len(query_norm) >= 3 and (
             query_norm in title_norm
             or query_norm in combined_norm
@@ -2732,23 +2822,25 @@ def _score_search_track(
                 for cand in candidate_strings
             )
             score += best_ratio * 2.0
+            # A long description mentioning every word is weaker evidence
+            # than the same words matching the actual title and performer.
+            if title_recall == 1.0 and artist_recall == 0.0:
+                score -= 2.5 * (1.0 - best_ratio)
     else:
         best_ratio = 0.0
 
-    # 3. Gentle preference for original tracks without dropping remixes/variants
-    is_relevant = token_recall > 0.0 or best_ratio >= 0.45
-    if is_relevant:
-        track_variants = _detect_track_variants(raw_title)
-        unrequested_variants = track_variants - query_variants
-        requested_hits = track_variants & query_variants
-        if not unrequested_variants:
-            score += 0.75
-            if requested_hits:
-                score += 0.25
-        else:
-            score -= 0.25 * min(len(unrequested_variants), 2)
+    # Version preference changes order only. A matching remix should still
+    # beat unrelated originals, and explicit version requests reverse the bias.
+    if token_recall > 0.0 or best_ratio >= 0.45:
+        variants = _search_track_variants(track)
+        if query_variants and token_recall >= 0.6:
+            score += 3.0 * len(variants & query_variants) / len(query_variants)
+        if variants - query_variants:
+            score -= 1.8
+        elif not variants and not query_variants:
+            score += 0.8
 
-    # 4. Mild provider popularity tie-breaker
+    # Use provider order as a mild tie-breaker.
     score += 0.45 / (1.0 + 0.25 * provider_index)
     return score
 
@@ -2760,12 +2852,18 @@ def _rank_search_tracks(
     if len(tracks) <= 1:
         return list(tracks)
 
-    query_norm = _normalize_search_text(query)
-    query_tokens = query_norm.split() if query_norm else []
+    query_variants = _detect_track_variants(query)
+    # Match the song itself separately so "remix" cannot make another
+    # song by the same artist more relevant than the requested title.
+    song_query = _strip_search_noise(query)
+    for name, pattern in _SEARCH_VARIANT_PATTERNS:
+        if name in query_variants:
+            song_query = pattern.sub(" ", song_query)
+    query_norm = _normalize_search_text(song_query) or _normalize_search_text(query)
+    query_tokens = query_norm.split()
     if not query_tokens:
         return list(tracks)
 
-    query_variants = _detect_track_variants(query)
     scored: list[tuple[float, int, dict[str, Any]]] = []
     for idx, track in enumerate(tracks):
         track_score = _score_search_track(
@@ -2784,10 +2882,12 @@ def _rank_search_tracks(
 # --------------------------------------------------------------------- search
 
 
-def _ytmusic_search_songs_sync(query: str, limit: int) -> list[dict[str, Any]]:
-    candidate_limit = min(MAX_SEARCH_RESULTS, max(limit * 2, 25))
+def _ytmusic_search_songs_sync(
+    query: str, limit: int, *, videos: bool = False
+) -> list[dict[str, Any]]:
+    candidate_limit = limit if videos else min(MAX_SEARCH_RESULTS, max(limit * 2, 25))
     raw_items = _ytmusic_call_sync(
-        "search", query, filter="songs", limit=candidate_limit
+        "search", query, filter="videos" if videos else "songs", limit=candidate_limit
     )
     if not isinstance(raw_items, list):
         return []
@@ -2797,14 +2897,15 @@ def _ytmusic_search_songs_sync(query: str, limit: int) -> list[dict[str, Any]]:
     for item in raw_items:
         if not isinstance(item, Mapping):
             continue
-        track = _ytmusic_item_to_track(item, allow_missing_duration=False)
+        if item.get("isAvailable") is False:
+            continue
+        track = _ytmusic_item_to_track(item, for_search=True)
         if not track or track["track_id"] in seen_ids:
             continue
         seen_ids.add(track["track_id"])
         results.append(track)
-        if len(results) >= candidate_limit:
-            break
 
+    # YouTube Music can return more than requested on its last page.
     return _rank_search_tracks(results, query)[:limit]
 
 
@@ -2831,7 +2932,7 @@ async def _deezer_search_tracks(
     for item in data:
         if not isinstance(item, Mapping):
             continue
-        track = _deezer_item_to_track(item)
+        track = _deezer_item_to_track(item, for_search=True)
         if not track or track["track_id"] in seen_ids:
             continue
         seen_ids.add(track["track_id"])
@@ -2845,12 +2946,13 @@ async def _deezer_search_tracks(
 def _search_yt_tracks_sync(
     query: str, limit: int, *, pool_size: int | None = None
 ) -> list[dict[str, Any]]:
+    is_direct_url = "://" in query
     params = {
         **_yt_dlp_base_params(),
-        "extract_flat": True,
+        # A shared video with a playlist ID may first resolve to a URL without metadata.
+        "extract_flat": "in_playlist" if is_direct_url else True,
     }
 
-    is_direct_url = "://" in query
     if is_direct_url:
         extract_target = _validate_public_http_url(query)
         log_target = extract_target
@@ -2879,7 +2981,7 @@ def _search_yt_tracks_sync(
     for entry in entries:
         if not isinstance(entry, Mapping):
             continue
-        if not is_direct_url and not _is_music_track(entry):
+        if not is_direct_url and not _is_music_track(entry, for_search=True):
             skipped += 1
             continue
 
@@ -2915,6 +3017,86 @@ def _search_yt_tracks_sync(
     return results
 
 
+def _matches_full_search(track: Mapping[str, Any], phrase: str) -> bool:
+    """Check the complete title or artist/title pair, including video credits."""
+    title = _strip_search_noise(track.get("title"))
+    artist = _strip_search_noise(track.get("artist"))
+    main_artist = _normalize_search_text(artist.split(",", 1)[0])
+    main = _main_search_title(title)
+    # Videos often embed the channel's artist credit or append a version label.
+    forms = {title, main, _title_without_artist(main)}
+    if _search_track_variants(track):
+        forms.add(re.split(r"\s*[\[(]", title, maxsplit=1)[0])
+    for form in forms:
+        name = _normalize_search_text(form)
+        if name and phrase in (name, f"{main_artist} {name}", f"{name} {main_artist}"):
+            return True
+    return False
+
+
+def _merge_search_matches(
+    songs: list[dict[str, Any]],
+    videos: list[dict[str, Any]],
+    phrase: str,
+    limit: int,
+) -> list[dict[str, Any]]:
+    """Promote one unmarked video, then catalog versions, then partial matches."""
+    matches = [video for video in videos if _matches_full_search(video, phrase)]
+    if not matches:
+        return songs
+
+    # Leave room for catalog versions ahead of other uploads with the same title.
+    exact, remaining = [], []
+    lead = next((video for video in matches if not _search_track_variants(video)), None)
+    if lead:
+        matches.remove(lead)
+        exact.append(lead)
+    for song in songs:
+        if _matches_full_search(song, phrase):
+            exact.append(song)
+        else:
+            remaining.append(song)
+    return (exact + matches + remaining)[:limit]
+
+
+async def _include_search_videos(
+    query: str, songs: list[dict[str, Any]], limit: int
+) -> list[dict[str, Any]]:
+    """Look in Videos when Songs lacks the requested recording."""
+    requested = _detect_track_variants(query)
+    phrase = _normalize_search_text(_strip_search_noise(query))
+    if songs:
+        top_versions = _search_track_variants(songs[0])
+        if requested and requested <= top_versions:
+            return songs
+        if not requested and not top_versions and (
+            _matches_full_search(songs[0], phrase)
+            or phrase == _normalize_search_text(songs[0].get("artist"))
+        ):
+            return songs
+
+    try:
+        videos = await asyncio.wait_for(
+            _run_in_ytmusic_pool(_ytmusic_search_songs_sync, query, 15, videos=True),
+            timeout=4.0,
+        )
+    except asyncio.CancelledError:
+        raise
+    except Exception:
+        logger.debug("Optional YT Music video search failed", exc_info=True)
+        return songs
+
+    seen = {track["track_id"] for track in songs}
+    extras = [video for video in videos if video["track_id"] not in seen]
+    if not requested:
+        return _merge_search_matches(songs, extras, phrase, limit)
+
+    versions = [video for video in extras if requested & _search_track_variants(video)]
+    if not versions:
+        return songs
+    return _rank_search_tracks(songs + versions, query)[:limit]
+
+
 async def search_tracks(
     query: str, limit: int = 15, *, pool_size: int | None = None
 ) -> list[dict[str, Any]]:
@@ -2923,11 +3105,7 @@ async def search_tracks(
     if not cleaned_query:
         return []
 
-    try:
-        safe_limit = int(limit)
-    except (TypeError, ValueError):
-        safe_limit = 15
-    safe_limit = max(1, min(safe_limit, MAX_SEARCH_RESULTS))
+    safe_limit = _result_limit(limit, default=15)
 
     is_direct_url = "://" in cleaned_query
     if is_direct_url:
@@ -2948,6 +3126,9 @@ async def search_tracks(
                     _ytmusic_search_songs_sync, cleaned_query, safe_limit
                 ),
                 timeout=YTMUSIC_SEARCH_TIMEOUT_SECONDS,
+            )
+            ytm_results = await _include_search_videos(
+                cleaned_query, ytm_results, safe_limit
             )
             if ytm_results:
                 return ytm_results
@@ -3020,18 +3201,28 @@ def _trending_snapshot_path() -> Path:
     return _audio_cache_dir() / TRENDING_SNAPSHOT_FILENAME
 
 
-def _save_trending_snapshot_sync(tracks: list[dict[str, Any]]) -> None:
+def _trending_deep_snapshot_path() -> Path:
+    return _audio_cache_dir() / TRENDING_DEEP_SNAPSHOT_FILENAME
+
+
+def _save_trending_snapshot_sync(
+    tracks: list[dict[str, Any]], target: Path | None = None
+) -> None:
     if not tracks:
         return
-    target = _trending_snapshot_path()
-    tmp_path = target.with_name(f"{target.name}.{uuid.uuid4().hex[:8]}.tmp")
+    resolved_target = target or _trending_snapshot_path()
+    tmp_path = resolved_target.with_name(
+        f"{resolved_target.name}.{uuid.uuid4().hex[:8]}.tmp"
+    )
     try:
         payload = json.dumps(tracks, ensure_ascii=False)
         tmp_path.write_text(payload, encoding="utf-8")
-        os.replace(tmp_path, target)
+        os.replace(tmp_path, resolved_target)
     except OSError:
         logger.debug(
-            "Не удалось сохранить снимок трендов в %s", target, exc_info=True
+            "Не удалось сохранить снимок трендов в %s",
+            resolved_target,
+            exc_info=True,
         )
     finally:
         try:
@@ -3040,15 +3231,19 @@ def _save_trending_snapshot_sync(tracks: list[dict[str, Any]]) -> None:
             pass
 
 
-def _load_trending_snapshot_sync() -> list[dict[str, Any]]:
-    target = _trending_snapshot_path()
-    if not target.is_file():
+def _load_trending_snapshot_sync(
+    target: Path | None = None,
+) -> list[dict[str, Any]]:
+    resolved_target = target or _trending_snapshot_path()
+    if not resolved_target.is_file():
         return []
     try:
-        raw = json.loads(target.read_text(encoding="utf-8"))
+        raw = json.loads(resolved_target.read_text(encoding="utf-8"))
     except (OSError, ValueError):
         logger.debug(
-            "Не удалось прочитать снимок трендов из %s", target, exc_info=True
+            "Не удалось прочитать снимок трендов из %s",
+            resolved_target,
+            exc_info=True,
         )
         return []
 
@@ -3087,120 +3282,64 @@ def _extract_chart_section_items(section: Any) -> list[Mapping[str, Any]]:
     return []
 
 
-def _fetch_ytmusic_charts_sync(limit: int) -> list[dict[str, Any]]:
-    primary_country = _get_ytmusic_chart_country()
-    countries: list[str] = [primary_country]
-    if primary_country != YTMUSIC_CHART_FALLBACK_COUNTRY:
-        countries.append(YTMUSIC_CHART_FALLBACK_COUNTRY)
+def _fetch_ytmusic_charts_sync(
+    country: str, limit: int
+) -> list[dict[str, Any]]:
+    """Read the weekly Top 100 before daily charts, ignoring unrelated shelves."""
+    charts = _ytmusic_call_sync("get_charts", country=country)
+    if not isinstance(charts, Mapping):
+        return []
 
     tracks: list[dict[str, Any]] = []
     seen_ids: set[str] = set()
-    chart_playlist_ids: list[str] = []
+    playlists: dict[str, int] = {}
 
-    def _collect_items(raw_items: Iterable[Mapping[str, Any]]) -> bool:
-        for item in raw_items:
-            if item.get("videoId"):
-                track = _ytmusic_item_to_track(
-                    item,
-                    min_seconds=TRENDING_MIN_TRACK_SECONDS,
-                    max_seconds=TRENDING_MAX_TRACK_SECONDS,
-                    allow_missing_duration=True,
-                )
-                if not track or track["track_id"] in seen_ids:
-                    continue
-                seen_ids.add(track["track_id"])
-                tracks.append(track)
-                if len(tracks) >= limit:
-                    return True
-            else:
-                pid = str(item.get("playlistId") or "").strip()
-                if pid and pid not in chart_playlist_ids:
-                    chart_playlist_ids.append(pid)
-        return False
-
-    for country in countries:
-        try:
-            charts = _ytmusic_call_sync("get_charts", country=country)
-        except Exception:
-            logger.debug(
-                "YTMusic get_charts(country=%r) завершился с ошибкой",
-                country,
-                exc_info=True,
-            )
-            continue
-
-        if not isinstance(charts, Mapping):
-            continue
-
-        for section_key in (
-            "songs",
-            "trending",
-            "videos",
-            "daily",
-            "weekly",
-            "genres",
-        ):
-            raw_items = _extract_chart_section_items(charts.get(section_key))
-            if _collect_items(raw_items):
-                return tracks
-
-        if len(tracks) >= limit:
-            break
-
-    # ytmusicapi >= 1.9 returns chart playlists (playlistId) instead of raw tracks
-    for pid in chart_playlist_ids[:3]:
-        if len(tracks) >= limit:
-            break
-        try:
-            pl = _ytmusic_call_sync(
-                "get_playlist", pid, limit=max(limit * 2, 40)
-            )
-        except Exception:
-            logger.debug(
-                "YTMusic get_playlist(chart=%r) завершился с ошибкой",
-                pid,
-                exc_info=True,
-            )
-            continue
-        if isinstance(pl, Mapping):
-            pl_tracks = pl.get("tracks")
-            if isinstance(pl_tracks, list) and _collect_items(
-                x for x in pl_tracks if isinstance(x, Mapping)
-            ):
-                return tracks
-
-    if len(tracks) < limit:
-        try:
-            explore = _ytmusic_call_sync("get_explore")
-        except Exception:
-            logger.debug(
-                "YTMusic get_explore() завершился с ошибкой", exc_info=True
-            )
-            explore = None
-        if isinstance(explore, Mapping):
-            for section_key in ("top_songs", "trending"):
-                raw_items = _extract_chart_section_items(
-                    explore.get(section_key)
-                )
-                if _collect_items(raw_items):
-                    return tracks
-
-    return tracks
-
-
-async def _fetch_deezer_chart_tracks(limit: int) -> list[dict[str, Any]]:
-    if limit <= 0:
-        return []
-    try:
-        payload = await _deezer_get_json(
-            "https://api.deezer.com/chart",
-            params={"limit": max(limit * 2, 40)},
-            timeout=TRENDING_DEEZER_CHART_TIMEOUT_SECONDS,
+    def add_song(item: Mapping[str, Any]) -> None:
+        if item.get("isAvailable") is False:
+            return
+        track = _ytmusic_item_to_track(
+            item,
+            min_seconds=TRENDING_MIN_TRACK_SECONDS,
+            max_seconds=TRENDING_MAX_TRACK_SECONDS,
+            allow_missing_duration=True,
         )
-    except Exception:
-        logger.debug("Deezer live chart fetch failed", exc_info=True)
-        return []
+        if track and track["track_id"] not in seen_ids:
+            seen_ids.add(track["track_id"])
+            tracks.append(track)
 
+    for section in ("songs", "weekly", "videos", "daily", "trending"):
+        for item in _extract_chart_section_items(charts.get(section)):
+            if item.get("videoId"):
+                add_song(item)
+                continue
+            pid = str(item.get("playlistId") or "").strip()
+            title = str(item.get("title") or "").casefold()
+            if not pid or "live performances" in title or "trending 20" in title:
+                continue
+            playlists[pid] = 0 if "100" in title or section == "weekly" else 1
+
+    for pid in sorted(playlists, key=playlists.get)[:2]:
+        if _is_shutting_down() or len(tracks) >= limit:
+            break
+        try:
+            playlist = _ytmusic_call_sync("get_playlist", pid, limit=100)
+        except Exception:
+            logger.debug("Chart playlist failed for %s", country, exc_info=True)
+            continue
+        if isinstance(playlist, Mapping):
+            for entry in playlist.get("tracks") or ():
+                if isinstance(entry, Mapping):
+                    add_song(entry)
+    return tracks[:limit]
+
+
+def _extract_deezer_track_items(
+    payload: Mapping[str, Any],
+    *,
+    min_seconds: int = TRENDING_MIN_TRACK_SECONDS,
+    max_seconds: int = TRENDING_MAX_TRACK_SECONDS,
+    limit: int = 100,
+) -> list[dict[str, Any]]:
     tracks_section = payload.get("tracks")
     raw_items: Any = (
         tracks_section.get("data")
@@ -3216,13 +3355,71 @@ async def _fetch_deezer_chart_tracks(limit: int) -> list[dict[str, Any]]:
             continue
         track = _deezer_item_to_track(
             item,
-            min_seconds=TRENDING_MIN_TRACK_SECONDS,
-            max_seconds=TRENDING_MAX_TRACK_SECONDS,
+            min_seconds=min_seconds,
+            max_seconds=max_seconds,
         )
         if track:
             results.append(track)
             if len(results) >= limit:
                 break
+    return results
+
+
+async def _fetch_deezer_chart_tracks(limit: int) -> list[dict[str, Any]]:
+    if limit <= 0:
+        return []
+    try:
+        payload = await _deezer_get_json(
+            "https://api.deezer.com/chart",
+            params={"limit": max(limit * 2, 40)},
+            timeout=TRENDING_DEEZER_CHART_TIMEOUT_SECONDS,
+        )
+    except Exception:
+        logger.debug("Deezer live chart fetch failed", exc_info=True)
+        return []
+
+    return _extract_deezer_track_items(payload, limit=limit)
+
+
+async def _fetch_deezer_deep_chart_tracks(limit: int) -> list[dict[str, Any]]:
+    """Fetch 100+ popular tracks from Deezer global & genre charts."""
+    if limit <= 0 or _is_shutting_down():
+        return []
+
+    endpoints: list[tuple[str, dict[str, Any]]] = [
+        ("https://api.deezer.com/chart/0/tracks", {"limit": 100, "index": 0}),
+        ("https://api.deezer.com/chart/0/tracks", {"limit": 100, "index": 100}),
+        ("https://api.deezer.com/chart", {"limit": 100}),
+        # Genre charts: Pop (132), Rap/Hip-Hop (116), Dance (113), Rock (152)
+        ("https://api.deezer.com/chart/132/tracks", {"limit": 50}),
+        ("https://api.deezer.com/chart/116/tracks", {"limit": 50}),
+        ("https://api.deezer.com/chart/113/tracks", {"limit": 50}),
+        ("https://api.deezer.com/chart/152/tracks", {"limit": 50}),
+    ]
+
+    results: list[dict[str, Any]] = []
+    seen_ids: set[str] = set()
+    for url, params in endpoints:
+        if len(results) >= limit or _is_shutting_down():
+            break
+        try:
+            payload = await _deezer_get_json(
+                url,
+                params=params,
+                timeout=TRENDING_DEEZER_CHART_TIMEOUT_SECONDS,
+            )
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            logger.debug("Deezer deep chart %s failed", url, exc_info=True)
+            continue
+
+        for track in _extract_deezer_track_items(payload, limit=100):
+            if track["track_id"] not in seen_ids:
+                seen_ids.add(track["track_id"])
+                results.append(track)
+                if len(results) >= limit:
+                    break
     return results
 
 
@@ -3234,7 +3431,11 @@ def _normalized_artist_title_key(track: Mapping[str, Any]) -> tuple[str, str]:
 
 
 def _merge_by_track_id(
-    tracks: list[dict[str, Any]], extra: list[dict[str, Any]], limit: int
+    tracks: list[dict[str, Any]],
+    extra: list[dict[str, Any]],
+    limit: int,
+    *,
+    max_per_artist: int = 2,
 ) -> list[dict[str, Any]]:
     seen_ids: set[str] = set()
     seen_pairs: set[tuple[str, str]] = set()
@@ -3256,7 +3457,7 @@ def _merge_by_track_id(
         artist_key = (
             (parsed_artist or str(track.get("artist") or "")).strip().lower()
         )
-        if artist_key and artist_counts.get(artist_key, 0) >= 2:
+        if artist_key and artist_counts.get(artist_key, 0) >= max_per_artist:
             continue
 
         seen_ids.add(track_id)
@@ -3264,17 +3465,7 @@ def _merge_by_track_id(
             seen_pairs.add(pair)
         if artist_key:
             artist_counts[artist_key] = artist_counts.get(artist_key, 0) + 1
-        merged.append(
-            {
-                "track_id": track_id,
-                "title": str(track.get("title") or "").strip(),
-                "artist": str(track.get("artist") or "").strip(),
-                "duration": _coerce_duration(track.get("duration")),
-                "thumbnail": _normalize_thumbnail_url(
-                    str(track.get("thumbnail") or "").strip()
-                ),
-            }
-        )
+        merged.append(_catalog_track(track, track_id))
         if len(merged) >= limit:
             break
 
@@ -3284,37 +3475,9 @@ def _merge_by_track_id(
 async def _refresh_trending_cache(limit: int) -> list[dict[str, Any]]:
     """Fetch live trending tracks from YT Music charts + Deezer chart with disk snapshot fallback."""
     fetch_limit = min(MAX_SEARCH_RESULTS, max(limit, TRENDING_CACHE_POOL_SIZE))
-    tracks: list[dict[str, Any]] = []
+    tracks = await _fetch_popular_tracks(fetch_limit)
 
-    # 1. Primary live charts: YouTube Music
-    try:
-        ytm_tracks = await asyncio.wait_for(
-            _run_in_ytmusic_pool(_fetch_ytmusic_charts_sync, fetch_limit),
-            timeout=TRENDING_CHART_TIMEOUT_SECONDS,
-        )
-        tracks = _merge_by_track_id(tracks, ytm_tracks, fetch_limit)
-    except asyncio.CancelledError:
-        raise
-    except Exception:
-        logger.debug(
-            "YTMusic charts failed or timed out, trying Deezer live chart",
-            exc_info=True,
-        )
-
-    # 2. Supplement / fallback: dynamic Deezer chart
-    if len(tracks) < fetch_limit:
-        try:
-            deezer_tracks = await asyncio.wait_for(
-                _fetch_deezer_chart_tracks(fetch_limit),
-                timeout=TRENDING_DEEZER_CHART_TIMEOUT_SECONDS,
-            )
-            tracks = _merge_by_track_id(tracks, deezer_tracks, fetch_limit)
-        except asyncio.CancelledError:
-            raise
-        except Exception:
-            logger.debug("Deezer live chart stage failed", exc_info=True)
-
-    # 3. Persist successful live snapshot, or load last successful snapshot on outage
+    # Persist successful live snapshot, or load last successful snapshot on outage
     if tracks:
         try:
             await _run_in_io_pool(_save_trending_snapshot_sync, tracks)
@@ -3382,12 +3545,7 @@ def _rotate_cached_tracks(tracks: list[dict[str, Any]]) -> list[dict[str, Any]]:
 
 async def get_trending_tracks(limit: int = 20) -> list[dict[str, Any]]:
     """Return the trending list using stale-while-revalidate."""
-    try:
-        safe_limit = int(limit)
-    except (TypeError, ValueError):
-        safe_limit = 20
-
-    safe_limit = max(1, min(safe_limit, MAX_SEARCH_RESULTS))
+    safe_limit = _result_limit(limit, default=20)
     fetch_limit = min(
         MAX_SEARCH_RESULTS, max(safe_limit, TRENDING_CACHE_POOL_SIZE)
     )
@@ -3446,6 +3604,299 @@ async def get_trending_tracks(limit: int = 20) -> list[dict[str, Any]]:
     return list(tracks)[:safe_limit]
 
 
+def _chart_keys(track: Mapping[str, Any]) -> tuple[str, str]:
+    artist = str(track.get("artist") or "").split(",", 1)[0].strip()
+    title = _strip_search_noise(str(track.get("title") or ""))
+    return _normalize_song_title(artist), _normalize_song_title(_main_search_title(title))
+
+
+def _popular_mix(
+    charts: dict[str, list[dict[str, Any]]],
+    deezer: list[dict[str, Any]],
+    limit: int,
+) -> list[dict[str, Any]]:
+    """Promote internationally charting songs, then mix in Russian-language hits."""
+    worldwide = charts.get(YTMUSIC_GLOBAL_CHART, [])
+    us = charts.get("US", [])
+    gb = charts.get("GB", [])
+    # The Turkish chart is only an exclusion reference. Some worldwide hits
+    # appear there too, so retain tracks also charting in the US or UK.
+    us_keys, gb_keys, dz_keys = (
+        {_chart_keys(t) for t in source} for source in (us, gb, deezer)
+    )
+    local_tr = {_chart_keys(t) for t in charts.get("TR", [])} - us_keys - gb_keys
+    # Rank by the number of independent charts, retaining world rank for ties.
+    def support(track: Mapping[str, Any]) -> int:
+        key = _chart_keys(track)
+        return sum(key in keys for keys in (us_keys, gb_keys, dz_keys))
+
+    confirmed = sorted((t for t in worldwide if support(t)), key=support, reverse=True)
+    international = []
+    russian = []
+    seen: set[tuple[str, str]] = set()
+    for source, batch in (
+        ("global", confirmed),
+        ("ru", charts.get("RU", [])),
+        ("global", _interleave_chart_sources(deezer, us)),
+        ("global", gb),
+        ("global", worldwide),
+    ):
+        for track in batch:
+            key = _chart_keys(track)
+            if key in seen or key in local_tr:
+                continue
+            title, artist = track["title"], track["artist"]
+            text = f"{artist} {title}"
+            if (
+                _TURKISH_CHARS_RE.search(text)
+                or _TURKISH_LATIN_RE.search(text)
+                or re.search(r"\b(?:turkish|türkiye|турецк\w*|elsen pro)\b", text, re.I)
+            ):
+                continue
+            # A Russian chart position alone does not establish language.
+            if _NON_RUSSIAN_CYRILLIC_RE.search(text):
+                continue
+            is_ru = _classify_track_region(title, artist) == "ru"
+            if source == "ru" and not is_ru:
+                continue
+            seen.add(key)
+            (russian if is_ru else international).append(track)
+
+    # Cyrillic titles also occur in neighbouring countries' charts.
+    # Prefer matches corroborated by the artist, keeping weaker matches later.
+    russian.sort(key=lambda t: not (
+        _CYRILLIC_RE.search(t["artist"]) or _CIS_LATIN_ARTIST_RE.search(t["artist"])
+    ))
+    international = _merge_by_track_id([], international, limit, max_per_artist=3)
+    russian = _merge_by_track_id([], russian, limit, max_per_artist=3)
+    # Vary the gaps once per chart refresh so pagination keeps the same order.
+    mixed = _interleave_chart_sources(international, russian, vary_spacing=True)
+    return _merge_by_track_id([], mixed, limit, max_per_artist=3)
+
+
+async def _fetch_popular_tracks(limit: int) -> list[dict[str, Any]]:
+    async def chart(country: str) -> list[dict[str, Any]]:
+        try:
+            return await asyncio.wait_for(
+                _run_in_ytmusic_pool(_fetch_ytmusic_charts_sync, country, max(limit, 80)),
+                timeout=TRENDING_CHART_TIMEOUT_SECONDS,
+            )
+        except Exception:
+            logger.debug("Chart unavailable: %s", country, exc_info=True)
+            return []
+
+    async def deezer_chart() -> list[dict[str, Any]]:
+        try:
+            fetch = (
+                _fetch_deezer_deep_chart_tracks if limit > MAX_SEARCH_RESULTS
+                else _fetch_deezer_chart_tracks
+            )
+            return await asyncio.wait_for(
+                fetch(limit), timeout=TRENDING_DEEZER_CHART_TIMEOUT_SECONDS
+            )
+        except Exception:
+            logger.debug("Deezer chart unavailable", exc_info=True)
+            return []
+
+    countries = (YTMUSIC_GLOBAL_CHART, "RU", "US", "GB", "TR")
+    *batches, deezer = await asyncio.gather(
+        *(chart(country) for country in countries), deezer_chart()
+    )
+    return _popular_mix(dict(zip(countries, batches)), deezer, limit)
+
+
+def _interleave_chart_sources(
+    primary: list[dict[str, Any]],
+    secondary: list[dict[str, Any]],
+    *,
+    vary_spacing: bool = False,
+) -> list[dict[str, Any]]:
+    """Keep both charts in rank order, averaging two primary tracks per secondary."""
+    blended: list[dict[str, Any]] = []
+    i = 0
+    j = 0
+    while i < len(primary) and j < len(secondary):
+        gap = random.randint(1, 3) if vary_spacing else 2
+        blended.extend(primary[i : i + gap])
+        i += gap
+        blended.append(secondary[j])
+        j += 1
+    blended.extend(primary[i:])
+    blended.extend(secondary[j:])
+    return blended
+
+
+async def _fetch_deep_trending_cascade(
+    target_size: int,
+    *,
+    existing_tracks: list[dict[str, Any]] | None = None,
+) -> tuple[list[dict[str, Any]], bool]:
+    """Fetch or expand a deep 100+ deduplicated pool of trending tracks."""
+    base = list(existing_tracks or ())
+    # On expansion, fetch the remaining chart once instead of every 20 tracks.
+    desired = TRENDING_MAX_POOL_SIZE if base else min(
+        TRENDING_MAX_POOL_SIZE, max(target_size, TRENDING_DEEP_POOL_SIZE)
+    )
+    fresh = await _fetch_popular_tracks(desired)
+    pool = _merge_by_track_id(base, fresh, desired, max_per_artist=3)
+
+    if pool:
+        try:
+            await _run_in_io_pool(
+                _save_trending_snapshot_sync,
+                pool,
+                _trending_deep_snapshot_path(),
+            )
+        except Exception:
+            logger.debug("Не удалось сохранить глубокий снимок трендов", exc_info=True)
+    elif not base:
+        try:
+            snap = await _run_in_io_pool(
+                _load_trending_snapshot_sync, _trending_deep_snapshot_path()
+            )
+            if not snap:
+                snap = await _run_in_io_pool(_load_trending_snapshot_sync)
+            pool = _merge_by_track_id([], snap, desired, max_per_artist=max_artist)
+        except Exception:
+            logger.debug("Не удалось загрузить глубокий снимок трендов", exc_info=True)
+
+    exhausted = bool(base) or len(pool) < desired or desired == TRENDING_MAX_POOL_SIZE
+    return pool, exhausted
+
+
+async def _refresh_deep_trending_cache(
+    target_size: int, *, expand_existing: bool = False
+) -> list[dict[str, Any]]:
+    async with _get_trending_deep_cache_lock():
+        existing = list(TRENDING_DEEP_CACHE["tracks"]) if expand_existing else []
+    pool, exhausted = await _fetch_deep_trending_cascade(
+        target_size, existing_tracks=existing or None
+    )
+    if not pool:
+        async with _get_trending_deep_cache_lock():
+            TRENDING_DEEP_CACHE["empty_at"] = time.monotonic()
+        return list(TRENDING_DEEP_CACHE["tracks"])
+
+    async with _get_trending_deep_cache_lock():
+        if expand_existing and TRENDING_DEEP_CACHE["tracks"]:
+            # Guarantee prefix stability: only append truly new items at the tail.
+            merged = _merge_by_track_id(
+                list(TRENDING_DEEP_CACHE["tracks"]),
+                pool,
+                TRENDING_MAX_POOL_SIZE,
+                max_per_artist=3,
+            )
+            TRENDING_DEEP_CACHE["tracks"] = merged
+            TRENDING_DEEP_CACHE["exhausted"] = exhausted
+        else:
+            TRENDING_DEEP_CACHE["tracks"] = list(pool)
+            TRENDING_DEEP_CACHE["exhausted"] = exhausted
+        TRENDING_DEEP_CACHE["updated_at"] = time.monotonic()
+        TRENDING_DEEP_CACHE["empty_at"] = 0.0
+        result = list(TRENDING_DEEP_CACHE["tracks"])
+
+    logger.info("Deep trending pool updated: %d tracks", len(result))
+    return result
+
+
+async def get_trending_page(
+    offset: int = 0, limit: int = 20
+) -> dict[str, Any]:
+    """Return a paginated slice of trending tracks backed by a 100+ deep pool."""
+    try:
+        safe_offset = max(0, int(offset))
+    except (TypeError, ValueError):
+        safe_offset = 0
+    safe_limit = _result_limit(limit, default=20)
+
+    needed = min(
+        TRENDING_MAX_POOL_SIZE,
+        max(TRENDING_DEEP_POOL_SIZE, safe_offset + safe_limit + 20),
+    )
+
+    global TRENDING_DEEP_REFRESH_TASK
+    loop = asyncio.get_running_loop()
+
+    async with _get_trending_deep_cache_lock():
+        cached = list(TRENDING_DEEP_CACHE["tracks"])
+        cache_age = time.monotonic() - TRENDING_DEEP_CACHE["updated_at"]
+        exhausted = bool(TRENDING_DEEP_CACHE.get("exhausted"))
+        empty_age = time.monotonic() - TRENDING_DEEP_CACHE["empty_at"]
+        recently_empty = (
+            TRENDING_DEEP_CACHE["empty_at"] > 0
+            and empty_age < TRENDING_EMPTY_RETRY_COOLDOWN_SECONDS
+        )
+
+        task = TRENDING_DEEP_REFRESH_TASK
+        if not _is_task_active_on_loop(task, loop):
+            if task is not None and not task.done():
+                _cancel_task_safely(task, loop)
+            TRENDING_DEEP_REFRESH_TASK = None
+            task = None
+
+        need_expand = (
+            bool(cached)
+            and safe_offset + safe_limit >= len(cached)
+            and not exhausted
+            and len(cached) < TRENDING_MAX_POOL_SIZE
+        )
+        need_cold = not cached and not recently_empty
+        need_bg_refresh = (
+            bool(cached)
+            and safe_offset == 0
+            and cache_age > TRENDING_CACHE_TTL_SECONDS
+        )
+
+        if task is None and (need_cold or need_expand or need_bg_refresh):
+            task = asyncio.create_task(
+                _refresh_deep_trending_cache(
+                    needed, expand_existing=need_expand
+                ),
+                name="trending-deep-refresh",
+            )
+            task.add_done_callback(_on_trending_refresh_done)
+            TRENDING_DEEP_REFRESH_TASK = task
+
+    # Wait synchronously only when we don't yet have enough cached items for this page
+    if task is not None and (not cached or safe_offset + safe_limit > len(cached)):
+        try:
+            await asyncio.wait_for(
+                asyncio.shield(task), timeout=TRENDING_COLD_WAIT_SECONDS + 5.0
+            )
+        except asyncio.CancelledError:
+            if not task.cancelled():
+                raise
+        except asyncio.TimeoutError:
+            logger.warning("Deep trending refresh timed out; serving available items")
+        except Exception:
+            logger.exception("Deep trending refresh failed unexpectedly")
+
+    async with _get_trending_deep_cache_lock():
+        pool = list(TRENDING_DEEP_CACHE["tracks"])
+        exhausted = bool(TRENDING_DEEP_CACHE.get("exhausted"))
+
+    if not pool:
+        # Fallback to basic trending cache if populated (e.g. by tests)
+        fallback = await get_trending_tracks(limit=min(MAX_SEARCH_RESULTS, safe_offset + safe_limit))
+        pool = list(fallback)
+        exhausted = True
+
+    items = pool[safe_offset : safe_offset + safe_limit]
+    end_index = safe_offset + len(items)
+    has_more = end_index < len(pool) or (
+        not exhausted
+        and len(pool) >= TRENDING_DEEP_POOL_SIZE
+        and end_index < TRENDING_MAX_POOL_SIZE
+    )
+    return {
+        "items": items,
+        "offset": safe_offset,
+        "limit": safe_limit,
+        "total": len(pool),
+        "has_more": bool(items) and has_more,
+    }
+
+
 # ---------------------------------------------------------------------- wave
 
 WAVE_MIN_TRACK_SECONDS = 60
@@ -3455,6 +3906,21 @@ WAVE_TOTAL_TIMEOUT_SECONDS = 45.0
 WAVE_CALL_TIMEOUT_SECONDS = 12.0
 WAVE_CONCURRENCY_LIMIT = 4
 
+MOOD_WAVE_MIN_TRACK_SECONDS = 90
+MOOD_WAVE_MAX_TRACK_SECONDS = 420
+MOOD_WAVE_MAX_TRACKS_PER_ARTIST = 2
+MOOD_WAVE_MAX_PLAYLISTS_PER_CATEGORY = 25
+MOOD_WAVE_PLAYLIST_FETCH_LIMIT = 60
+MOOD_WAVE_MAX_PLAYLIST_BATCHES = 3
+
+_MOOD_EXCLUDED_VIDEO_TYPES = frozenset(
+    {
+        "MUSIC_VIDEO_TYPE_UGC",
+        "MUSIC_VIDEO_TYPE_PODCAST_EPISODE",
+        "MUSIC_VIDEO_TYPE_PRIVATELY_OWNED_TRACK",
+    }
+)
+
 TASTE_QUERY_SUFFIXES = ("official audio", "track", "популярные треки")
 
 _DUPLICATE_SUBSTRING_MIN_LEN = 12
@@ -3462,102 +3928,713 @@ _DUPLICATE_LENGTH_RATIO_MIN = 0.6
 
 _SUPPORTED_WAVE_MOODS = frozenset({"calm", "energetic", "aggressive", "sad"})
 
-# Keywords used to dynamically map wave moods to live YT Music mood/genre categories
-# and Deezer live radio stations.
+# Keywords used to dynamically map wave moods to official YT Music mood categories
+# across both English and Russian locales.
 _MOOD_CATEGORY_KEYWORDS: dict[str, tuple[str, ...]] = {
     "calm": (
         "chill",
         "focus",
         "sleep",
-        "relax",
-        "ambient",
-        "lo-fi",
-        "lofi",
-        "acoustic",
-        "classical",
-        "piano",
-        "jazz",
-        "feel good",
         "спокой",
-        "чилл",
-        "фокус",
-        "концентр",
-        "сон",
-        "для сна",
-        "расслаб",
+        "релакс",
         "отдых",
-        "медитац",
-        "акуст",
-        "классик",
-        "джаз",
+        "фокус",
+        "концентрац",
+        "сон",
     ),
     "energetic": (
-        "energy",
-        "energ",
-        "party",
-        "workout",
-        "dance",
-        "electronic",
         "feel good",
-        "pop",
-        "funk",
-        "disco",
-        "hits",
+        "party",
+        "energ",
+        "хорошее",
+        "вечеринк",
         "энерг",
-        "бодр",
-        "вечерин",
-        "трениров",
-        "фитнес",
-        "танц",
-        "электрон",
-        "поп",
-        "хиты",
-        "диско",
     ),
     "aggressive": (
-        "metal",
-        "hard rock",
-        "punk",
-        "rock",
-        "hip-hop",
-        "hip hop",
-        "rap",
         "workout",
-        "phonk",
-        "trap",
-        "electronic",
-        "метал",
-        "рок",
-        "панк",
-        "хип-хоп",
-        "рэп",
-        "фонк",
-        "трэп",
+        "energ",
         "трениров",
+        "энерг",
     ),
     "sad": (
         "sad",
         "melanchol",
-        "indie",
-        "alternative",
-        "blues",
-        "soul",
-        "romance",
-        "r&b",
-        "folk",
         "груст",
         "меланхол",
-        "романт",
-        "инди",
-        "альтернатив",
-        "блюз",
-        "соул",
-        "фолк",
     ),
 }
 
+# Category pages mix genres and repeat some playlists across shelves. Require
+# a title that matches the genre advertised by the mood chip before sampling.
+_MOOD_PLAYLIST_MATCH_RE: dict[str, re.Pattern[str]] = {
+    "calm": re.compile(
+        r"\b(?:lo[\s-]?fi|chillhop|chillwave|chill[\s-]?out|ambient|downtempo|"
+        r"лоу?[\s-]?фай|чилл?(?:хоп|аут)|[эа]мбиент\w*|даунтемпо)\b",
+        re.IGNORECASE,
+    ),
+    "energetic": re.compile(
+        r"\b(?:dance|edm|pop|поп|д[эа]нс|танц(?:ы|уем|уй\w*|евальн\w*))\b",
+        re.IGNORECASE,
+    ),
+    "aggressive": re.compile(
+        r"\b(?:phonk|hard[\s-]?(?:style|bass|techno|dance|core)|"
+        r"фонк\w*|хард[\s-]?(?:стайл|бас\w*|техно|кор))\b",
+        re.IGNORECASE,
+    ),
+    "sad": re.compile(
+        r"\b(?:sad(?:dest|forever)?|melanchol\w*|slowcore|heartbreak\w*|"
+        r"break[\s-]?up\w*|broken hearts?|lonely|груст\w*|меланхол\w*|"
+        r"печаль\w*|одинок\w*|расставан\w*|разбит\w* серд\w*)\b",
+        re.IGNORECASE,
+    ),
+}
+
+# Shared by playlist titles and track metadata. Keep word boundaries so e.g.
+# "хор" does not reject "Хорошо".
+_MOOD_UNSUITABLE_RE = re.compile(
+    r"\b(?:choirs?|choral\w*|chorus|chants?|gospel|worship|hymns?|"
+    r"classical|symphon\w*|opera|lullab(?:y|ies)|meditation|"
+    r"хор(?:а|у|е|ом|ы|ов|ов(?:ой|ая|ые|ое|ого|ых|ую|ым|ыми)|ист\w*)?|"
+    r"песнопени\w*|церковн\w*|молитв\w*|классическ\w*|классика|"
+    r"симфони\w*|оперн\w*|колыбельн\w*|медитаци\w*)\b",
+    re.IGNORECASE,
+)
+
+# Pre-filter unrelated regional chart playlists before loading tracklists.
+_MOOD_PLAYLIST_REGIONAL_EXCLUDE_RE = re.compile(
+    r"(?:"
+    r"\b(?:"
+    r"hindi|punjabi|tamil|telugu|malayalam|kannada|bhojpuri|bhangra|"
+    r"desi|bollywood|tollywood|kollywood|mollywood|indian|tadka|kuthu|ekdum|safarnama|"
+    r"arabic|arab|khaleeji|egyptian|iraqi|dabkeh|maghreb|"
+    r"turkish|turkey|arabesk|anatolian?|"
+    r"indo|indonesian|dangdut|galau|jiwang|pinoy|filipino|opm|"
+    r"sertanejo|pagode|corridos|regional\s+mexican|rancheros?|"
+    r"afro|afrobeats?|amapiano|naija|mzansi|owambe"
+    r")\b"
+    r"|türk\w*"
+    r"|болл?ивуд\w*|хинди\b|панджаб\w*|тамиль?\w*|телугу\b|деси\b"
+    r"|арабск\w*|иракск\w*|египетск\w*|турецк\w*|турци\w*|индонез\w*|дангдут\w*|сертанежо\b"
+    r"|афробит\w*|филиппин\w*|пиной\b"
+    r"|[\u0600-\u06FF\u0900-\u0DFF]"
+    r")",
+    re.IGNORECASE | re.UNICODE,
+)
+
+# Mixed labels like "Pop-Punk Party" and "Salsa for Broken Hearts" can
+# match a mood keyword while belonging to a different genre.
+_MOOD_PLAYLIST_OTHER_GENRES_RE = re.compile(
+    r"\b(?:punk|rock|country|salsa|jazz|christian|панк|рок|кантри|"
+    r"сальса|джаз\w*|христианск\w*)\b",
+    re.IGNORECASE,
+)
+
+# Pre-filter literal non-music sound/noise playlists (white noise, rain, ASMR).
+_MOOD_PLAYLIST_NON_MUSIC_RE = re.compile(
+    r"\b(?:"
+    r"white\s+noise|brown\s+noise|pink\s+noise|"
+    r"rain\s+sounds|nature\s+sounds|birds\s*&\s*streams|wind\s*&\s*rain|"
+    r"sound\s+healing|asmr|sleeping\s+on\s+the\s+beach|"
+    r"белый\s+шум|розовый\s+шум|звуки\s+дождя|звуки\s+природы|асмр"
+    r")\b",
+    re.IGNORECASE | re.UNICODE,
+)
+
+_WAVE_TRACK_NEGATIVE_RE: dict[str, re.Pattern[str]] = {
+    "aggressive": re.compile(
+        r"\b(?:eagles|hotel\s+california|u2|pride\s*\(in\s+the\s+name|"
+        r"fleetwood\s+mac|dire\s+straits|rolling\s+stones|elton\s+john|"
+        r"coldplay|ed\s+sheeran|adele|lana\s+del\s+rey|ludovico\s+einaudi|"
+        r"yiruma|unplugged|acoustic(?:\s+version)?|piano(?:\s+version)?|"
+        r"lullaby|meditation|relaxing|easy\s+listening|sleep|chillout|"
+        r"lo[\s-]?fi|ambient|акустик\w*|фортепиан\w*|лоу?[\s-]?фай|эмбиент)\b",
+        re.IGNORECASE,
+    ),
+    "calm": re.compile(
+        r"\b(?:phonk|hardstyle|death\s+metal|metalcore|grindcore|dubstep|"
+        r"gabber|speedcore|earrape|bass\s*boost(?:ed)?|hardcore|"
+        r"фонк\w*|хардстайл|дабстеп|металкор)\b",
+        re.IGNORECASE,
+    ),
+    "sad": re.compile(
+        r"\b(?:workout|gym\s+mix|party\s+anthem|twerk|hardstyle|phonk|"
+        r"трениров\w*|вечеринк\w*|фонк\w*|хардстайл)\b",
+        re.IGNORECASE,
+    ),
+    "energetic": re.compile(
+        r"\b(?:sleep|rain\s+sounds|white\s+noise|meditation|lullaby|asmr|"
+        r"lo[\s-]?fi|ambient|chill\w*|ballads?|sad|phonk|hardstyle|"
+        r"breakup|расставан\w*|лоу?[\s-]?фай|эмбиент|спокойн\w*|"
+        r"баллад\w*|груст\w*|фонк\w*)\b",
+        re.IGNORECASE,
+    ),
+}
+
+_CALM_INSTRUMENTAL_PIANO_RE = re.compile(
+    r"\b(?:piano\s+solo|solo\s+piano|sonata|nocturne|etude|prelude|"
+    r"symphony|concerto|op\.\s*\d+|ludovico\s+einaudi|yiruma|max\s+richter|"
+    r"olafur\s+arnalds|ólafur\s+arnalds|yann\s+tiersen|erik\s+satie|"
+    r"chopin|debussy|beethoven|mozart|bach|classical\s+piano|neoclassical)\b",
+    re.IGNORECASE,
+)
+
+# Script & regional cluster detectors for wave balancing
+_CYRILLIC_RE = re.compile(r"[\u0400-\u04FF\u0500-\u052F]")
+_HANGUL_RE = re.compile(r"[\uAC00-\uD7AF\u1100-\u11FF\u3130-\u318F]")
+_ARABIC_RE = re.compile(r"[\u0600-\u06FF\u0750-\u077F\u08A0-\u08FF]")
+_CJK_RE = re.compile(r"[\u3040-\u30FF\u4E00-\u9FFF]")
+_INDIC_RE = re.compile(r"[\u0900-\u0DFF]")
+_THAI_RE = re.compile(r"[\u0E00-\u0E7F]")
+_HEBREW_RE = re.compile(r"[\u0590-\u05FF]")
+_NON_RUSSIAN_CYRILLIC_RE = re.compile(r"[әғқңөұүһҷҳӣӯўієїґђљњћџ]", re.I)
+_TURKISH_CHARS_RE = re.compile(r"[ğĞşŞıİ]")
+
+_KOREAN_SURNAMES = (
+    r"Kim|Lee|Park|Choi|Jung|Jeong|Kang|Yoon|Jang|Lim|Han|Seo|Kwon|Hwang|"
+    r"Ahn|Song|Yoo|Hong|Jeon|Bae|Baek|Sung|Moon|Shin|Kwak|Oh|Ryu|Sim|Shim|Cho"
+)
+_KOREAN_GIVEN_SYL = (
+    r"kyung|seung|hyo|hye|yeon|soo|jae|joon|hyun|woo|young|min|ji|eun|tae|"
+    r"jin|chan|bin|hoon|jun|sun|hee|ra|rin|seok|guk|gak|cheol|yeul|shik|"
+    r"beom|bum|myung|kwang|gyu|wook|hyuk|dong|chul|sang|sik|hwan|woong|seon|byeol"
+)
+_ROMANIZED_KOREAN_RE = re.compile(
+    rf"(?:\b(?:{_KOREAN_SURNAMES})\s+[A-Za-z]*(?:{_KOREAN_GIVEN_SYL})[A-Za-z-]*"
+    r"|\b(?:sung\s+si\s+kyung|kim\s+na[-\s]?young|v\.o\.s|davichi|"
+    r"park\s+hyo\s+shin|jung\s+seung\s+hwan|paul\s+kim|melomance|heize|bol4|"
+    r"akmu|taeyeon|baekhyun|kyuhyun|gummy|ailee|k\.will|huh\s+gak|"
+    r"hwang\s+chi\s+yeul|lim\s+young\s+woong|lee\s+mujin|sg\s+wannabe|"
+    r"mc\s+the\s+max|monday\s+kiz|urban\s+zakapa|lee\s+hi|younha|kassy|"
+    r"roy\s+kim|baek\s+ji\s+young|kim\s+bum\s+soo|yoon\s+jong\s+shin|"
+    r"lim\s+chang\s+jung|10cm|bts|blackpink|stray\s+kids|newjeans|aespa|"
+    r"seventeen|twice|le\s+sserafim|enhypen|nct|exo|itzy|red\s+velvet|"
+    r"mamamoo|monsta\s+x|ateez|k-?pop|k-?drama)\b"
+    r"|\bost\b.*\bpart\s*\d+\b)",
+    re.IGNORECASE,
+)
+
+_MAGHREB_ARABIC_LATIN_RE = re.compile(
+    r"(?:\b(?:elgrandetoto|el\s+grande\s+toto|didine\s+canon(?:\s*16)?|"
+    r"a\.l\.a|7ari|soolking|balti|draganov|inkonnu|tagne|dollypran|small\s+x|"
+    r"dizzy\s+dros|don\s+bigg|kouz1|samara|sanfara|kafon|nordo|klay\s+bbj|"
+    r"shobee|snor|madd|stormy|l'alg[eé]rino|cheb\s+\w+|chaba\s+\w+|tiiwtiiw|"
+    r"fianso|ninho|kofs|maes|heuss|wejdene|amr\s+diab|tamer\s+hosny|"
+    r"nancy\s+ajram|sherine|cairokee|wegz|marwan\s+pablo|saad\s+lamjarred|"
+    r"zuhair\s+bahaoui|hatim\s+ammor|douzi|habibi|qalbi|galbi|dounia|"
+    r"zahri|khoya|sahbi|bghit|kifach|machi|walou|maghreb|casablanca|"
+    r"chaabi|gnawa|ra[iï]|arabic|arab)\b)",
+    re.IGNORECASE,
+)
+
+_TURKISH_LATIN_RE = re.compile(
+    r"\b(?:turkce|türkçe|sarki|şarkı|arabesk|seviyorum|kalbim|ozledim|"
+    r"uzgunum|tarkan|sezen\s+aksu|ezhel|murda|lvbel|cakal|blok3|sefo|"
+    r"semicenk|reynmen|duman|sagopa|ceza)\b",
+    re.IGNORECASE,
+)
+
+_CIS_LATIN_ARTIST_RE = re.compile(
+    r"\b(?:miyagi|andy\s+panda|scriptonite|skryptonite|morgenshtern|"
+    r"pharaoh|kizaru|obladaet|og\s+buda|friendly\s+thug|big\s+baby\s+tape|"
+    r"dvrst|ic3peak|molchat\s+doma|plenka|t\.a\.t\.u\.|zivert|instasamka|"
+    r"macan|hammali|navai|jony|xcho|aarne|oxxxymiron|saluki|gone\.fludd|"
+    r"pyrokinesis|niletto|anna\s+asti|egor\s+kreed|basta|t-fest|10age|"
+    r"sqwoz\s+bab|dead\s+blonde|gspd|lida|mayot|soda\s+luv|bushido\s+zho|"
+    r"nkeeei|jah\s+khalib|max\s+korzh|zemfira|ramil|feduk|eldzhey|markul|"
+    r"lizer|tri\s+dnya\s+dozhdya|polnalyubvi|alblak|9mice|kai\s+angel|"
+    r"santiz|kambulat|ulukmanapo|irina\s+kairatovna|kordhell)\b",
+    re.IGNORECASE,
+)
+
+
+def _classify_track_region(title: Any, artist: Any) -> str:
+    """Classify a track into ``ru``, ``intl``, or a narrow ``niche:<cluster>``."""
+    title_str = str(title or "").strip()
+    artist_str = str(artist or "").strip()
+    combined = f"{artist_str} {title_str}".strip()
+    if not combined:
+        return "intl"
+
+    if _HANGUL_RE.search(combined):
+        return "niche:ko"
+    if _ARABIC_RE.search(combined):
+        return "niche:ar"
+    if _CJK_RE.search(combined):
+        return "niche:cjk"
+    if _INDIC_RE.search(combined):
+        return "niche:in"
+    if _THAI_RE.search(combined):
+        return "niche:th"
+    if _HEBREW_RE.search(combined):
+        return "niche:he"
+    if _TURKISH_CHARS_RE.search(combined):
+        return "niche:tr"
+    if _CYRILLIC_RE.search(combined):
+        return "ru"
+
+    if _ROMANIZED_KOREAN_RE.search(combined):
+        return "niche:ko"
+    if _MAGHREB_ARABIC_LATIN_RE.search(combined):
+        return "niche:ar"
+    if _TURKISH_LATIN_RE.search(combined):
+        return "niche:tr"
+    if _CIS_LATIN_ARTIST_RE.search(combined):
+        return "ru"
+
+    return "intl"
+
+
+def _apply_source_cluster_contagion(entries: list[dict[str, Any]]) -> None:
+    """Propagate dominant niche cluster within homogeneous playlists/seeds."""
+    by_source: dict[str, list[dict[str, Any]]] = {}
+    for entry in entries:
+        src = str(entry.get("source_id") or "")
+        if src:
+            by_source.setdefault(src, []).append(entry)
+
+    for src_entries in by_source.values():
+        if len(src_entries) < 4:
+            continue
+        niche_counts: dict[str, int] = {}
+        for item in src_entries:
+            reg = item["region"]
+            if reg.startswith("niche:"):
+                niche_counts[reg] = niche_counts.get(reg, 0) + 1
+        if not niche_counts:
+            continue
+        top_niche, top_count = max(niche_counts.items(), key=lambda kv: kv[1])
+        if top_count >= 3 and (top_count / len(src_entries)) >= 0.4:
+            for item in src_entries:
+                if item["region"] == "intl":
+                    item["region"] = top_niche
+
+
+def _extract_taste_hints(
+    favorites: Iterable[Mapping[str, Any]] | None,
+) -> dict[str, Any]:
+    fav_list = [f for f in (favorites or ()) if isinstance(f, Mapping)]
+    liked_ids: set[str] = set()
+    liked_titles: set[str] = set()
+    liked_artists: set[str] = set()
+    liked_tokens: set[str] = set()
+    artist_counts: dict[str, int] = {}
+    artist_display: dict[str, str] = {}
+    niche_counts: dict[str, int] = {}
+    region_counts: dict[str, int] = {"ru": 0, "intl": 0, "niche": 0}
+
+    for fav in fav_list:
+        tid = str(fav.get("track_id") or "").strip()
+        if tid:
+            liked_ids.add(tid)
+        parsed = _parse_favorite_item(fav)
+        title = parsed["title"] or str(fav.get("title") or "").strip()
+        artist = parsed["artist"] or str(fav.get("artist") or "").strip()
+        norm_title = _normalize_song_title(title)
+        if norm_title:
+            liked_titles.add(norm_title)
+        raw_norm_title = _normalize_song_title(fav.get("title"))
+        if raw_norm_title:
+            liked_titles.add(raw_norm_title)
+        if artist:
+            akey = artist.lower()
+            liked_artists.add(akey)
+            artist_counts[akey] = artist_counts.get(akey, 0) + 1
+            artist_display.setdefault(akey, artist)
+        liked_tokens.update(_tokenize_music_text(f"{artist} {title}"))
+
+        reg = _classify_track_region(title, artist)
+        if reg.startswith("niche:"):
+            niche_counts[reg] = niche_counts.get(reg, 0) + 1
+            region_counts["niche"] += 1
+        elif reg == "ru":
+            region_counts["ru"] += 1
+        else:
+            region_counts["intl"] += 1
+
+    total_favs = len(fav_list)
+    allowed_niches: set[str] = set()
+    if total_favs >= 2:
+        for cluster, count in niche_counts.items():
+            if count >= 2 and (count / total_favs) >= 0.2:
+                allowed_niches.add(cluster)
+
+    top_artists = [
+        artist_display[k]
+        for k, _ in sorted(artist_counts.items(), key=lambda item: -item[1])
+    ][:6]
+
+    return {
+        "liked_ids": liked_ids,
+        "liked_titles": liked_titles,
+        "liked_artists": liked_artists,
+        "liked_tokens": liked_tokens,
+        "allowed_niches": allowed_niches,
+        "top_artists": top_artists,
+        "region_counts": region_counts,
+        "total_favs": total_favs,
+    }
+
+
+def _track_matches_mood(track: Mapping[str, Any], vibe: str) -> bool:
+    if not vibe:
+        return True
+    neg_re = _WAVE_TRACK_NEGATIVE_RE.get(vibe)
+    if neg_re is None:
+        return True
+    combined = f"{track.get('artist') or ''} {track.get('title') or ''}".strip()
+    return not bool(neg_re.search(combined))
+
+
+def _interleave_wave_tracks(
+    buckets: dict[str, list[dict[str, Any]]],
+    limit: int,
+) -> list[dict[str, Any]]:
+    """Interleave selected buckets while preventing consecutive same-artist/niche runs."""
+    queues: dict[str, list[dict[str, Any]]] = {
+        k: list(v) for k, v in buckets.items() if v
+    }
+    total = sum(len(v) for v in queues.values())
+    if total == 0:
+        return []
+
+    target_total = min(limit, total)
+    order_weights: dict[str, float] = {
+        k: len(v) / float(total) for k, v in queues.items()
+    }
+    picked_counts: dict[str, int] = {k: 0 for k in queues}
+    result: list[dict[str, Any]] = []
+    last_artist = ""
+    last_bucket = ""
+    same_bucket_streak = 0
+
+    while len(result) < target_total:
+        available = [k for k, v in queues.items() if v]
+        if not available:
+            break
+
+        step = len(result) + 1
+        # Rank buckets by deficit from ideal proportion, avoiding streaks and niche adjacency
+        def _bucket_priority(bkey: str) -> tuple[int, float]:
+            is_niche = bkey.startswith("niche:")
+            niche_adjacent = 1 if (is_niche and last_bucket.startswith("niche:")) else 0
+            streak_penalty = 1 if (bkey == last_bucket and same_bucket_streak >= 2 and len(available) > 1) else 0
+            deficit = (order_weights[bkey] * step) - picked_counts[bkey]
+            return (niche_adjacent + streak_penalty, -deficit)
+
+        available.sort(key=_bucket_priority)
+
+        chosen_bucket = None
+        chosen_idx = 0
+        for bkey in available:
+            items = queues[bkey]
+            for idx, entry in enumerate(items):
+                if entry["artist_key"] and entry["artist_key"] == last_artist:
+                    continue
+                chosen_bucket = bkey
+                chosen_idx = idx
+                break
+            if chosen_bucket is not None:
+                break
+
+        if chosen_bucket is None:
+            chosen_bucket = available[0]
+            chosen_idx = 0
+
+        chosen = queues[chosen_bucket].pop(chosen_idx)
+        result.append(chosen["track"])
+        picked_counts[chosen_bucket] += 1
+        last_artist = chosen["artist_key"]
+        if chosen_bucket == last_bucket:
+            same_bucket_streak += 1
+        else:
+            last_bucket = chosen_bucket
+            same_bucket_streak = 1
+
+    return result
+
+
+def _prepare_wave_entries(
+    candidates: Iterable[Mapping[str, Any]],
+    *,
+    vibe: str,
+    hints: Mapping[str, Any],
+    seen_ids: set[str],
+    seen_titles: set[str],
+    allow_unknown_duration: bool,
+) -> list[dict[str, Any]]:
+    """Filter and score candidates before applying regional quotas."""
+    raw_entries: list[dict[str, Any]] = []
+    for item in candidates:
+        if not isinstance(item, Mapping):
+            continue
+        track = item
+        if "track" in item and isinstance(item.get("track"), Mapping):
+            track = item.get("track")
+        source_id = str(item.get("source_id") or "default")
+        base_score = float(item.get("score") or 0.0) if "track" in item else 0.0
+
+        track_id = str(track.get("track_id") or "").strip()
+        if not track_id or track_id in seen_ids:
+            continue
+        if not _is_wave_track(track, allow_unknown_duration=allow_unknown_duration):
+            continue
+        if not _track_matches_mood(track, vibe):
+            continue
+
+        title_key = _song_title_key(track)
+        if _is_duplicate_title(title_key, seen_titles):
+            continue
+
+        parsed = _parse_favorite_item(track)
+        artist_clean = parsed["artist"] or str(track.get("artist") or "").strip()
+        artist_key = artist_clean.lower()
+        title_clean = str(track.get("title") or "").strip()
+        region = _classify_track_region(title_clean, artist_clean)
+
+        # Gentle user taste bonus without breaking mood or region quotas
+        taste_bonus = 0.0
+        if artist_key and artist_key in hints["liked_artists"]:
+            taste_bonus += 1.2
+        elif hints["liked_tokens"]:
+            tokens = _tokenize_music_text(f"{artist_clean} {title_clean}")
+            if tokens & hints["liked_tokens"]:
+                taste_bonus += 0.5
+
+        seen_ids.add(track_id)
+        if title_key:
+            seen_titles.add(title_key)
+
+        is_piano_calm = (
+            vibe == "calm"
+            and bool(_CALM_INSTRUMENTAL_PIANO_RE.search(f"{artist_clean} {title_clean}"))
+        )
+        raw_entries.append(
+            {
+                "track": _catalog_track(track, track_id, title=title_clean),
+                "source_id": source_id,
+                "region": region,
+                "artist_key": artist_key,
+                "score": base_score + taste_bonus + random.uniform(0.0, 1.35),
+                "is_piano_calm": is_piano_calm,
+            }
+        )
+    return raw_entries
+
+
+def _round_robin_bucket(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Take one track per source in turn, best score first within each source."""
+    if len(items) <= 1:
+        return list(items)
+    by_source: dict[str, list[dict[str, Any]]] = {}
+    for entry in items:
+        by_source.setdefault(entry["source_id"], []).append(entry)
+    for tracks in by_source.values():
+        tracks.sort(key=lambda entry: -entry["score"])
+    sources = list(by_source)
+    random.shuffle(sources)
+    return _round_robin([by_source[source] for source in sources])
+
+
+def _round_robin(buckets: list[list[_T]]) -> list[_T]:
+    active = deque(iter(bucket) for bucket in buckets)
+    ordered: list[_T] = []
+    while active:
+        bucket = active.popleft()
+        try:
+            ordered.append(next(bucket))
+        except StopIteration:
+            continue
+        active.append(bucket)
+    return ordered
+
+
+def _select_balanced_wave(
+    candidates: Iterable[Mapping[str, Any]],
+    limit: int,
+    *,
+    vibe: str = "",
+    favorites: Iterable[Mapping[str, Any]] | None = None,
+    exclude_favorites: bool = True,
+    exclude_ids: Iterable[str] | None = None,
+    exclude_titles: Iterable[str] | None = None,
+    allow_unknown_duration: bool = True,
+    max_per_artist: int = WAVE_MAX_TRACKS_PER_ARTIST,
+    target_ru_ratio: float = 0.52,
+    target_intl_ratio: float = 0.40,
+) -> list[dict[str, Any]]:
+    """Deduplicate, balance RU/INTL/niche quotas, respect tastes, and diversify seeds."""
+    safe_limit = max(1, int(limit))
+    hints = _extract_taste_hints(favorites)
+
+    seen_ids = {str(x).strip() for x in (exclude_ids or ()) if str(x).strip()}
+    seen_titles = {str(x).strip() for x in (exclude_titles or ()) if str(x).strip()}
+    if exclude_favorites:
+        seen_ids.update(hints["liked_ids"])
+        seen_titles.update(hints["liked_titles"])
+    allowed_niches: set[str] = hints["allowed_niches"]
+
+    raw_entries = _prepare_wave_entries(
+        candidates,
+        vibe=vibe,
+        hints=hints,
+        seen_ids=seen_ids,
+        seen_titles=seen_titles,
+        allow_unknown_duration=allow_unknown_duration,
+    )
+    if not raw_entries:
+        return []
+
+    _apply_source_cluster_contagion(raw_entries)
+    ru_items = _round_robin_bucket([e for e in raw_entries if e["region"] == "ru"])
+    intl_items = _round_robin_bucket([e for e in raw_entries if e["region"] == "intl"])
+    user_niche_items = _round_robin_bucket(
+        [e for e in raw_entries if e["region"] in allowed_niches]
+    )
+    niche_items = _round_robin_bucket(
+        [
+            e
+            for e in raw_entries
+            if e["region"].startswith("niche:") and e["region"] not in allowed_niches
+        ]
+    )
+
+    # Compute regional quotas
+    target_ru = max(0, round(safe_limit * target_ru_ratio))
+    target_intl = max(0, round(safe_limit * target_intl_ratio))
+    max_niche_total = 0 if safe_limit <= 4 else min(2, int(safe_limit * 0.15))
+    max_user_niche = max(0, round(safe_limit * 0.35)) if user_niche_items else 0
+    if user_niche_items:
+        reserved_ru = max_user_niche // 2
+        reserved_intl = max_user_niche - reserved_ru
+        target_ru = max(0, target_ru - reserved_ru)
+        target_intl = max(0, target_intl - reserved_intl)
+
+    max_piano_calm = max(2, int(safe_limit * 0.25)) if vibe == "calm" else safe_limit
+    piano_calm_count = 0
+    artist_counts: dict[str, int] = {}
+    niche_cluster_counts: dict[str, int] = {}
+
+    picked_ids: set[str] = set()
+
+    def _fill_from_pool(
+        pool: list[dict[str, Any]],
+        dest: list[dict[str, Any]],
+        quota: int,
+        *,
+        artist_cap: int,
+        respect_piano_cap: bool = True,
+        per_cluster_cap: int | None = None,
+    ) -> None:
+        nonlocal piano_calm_count
+        for entry in pool:
+            if len(dest) >= quota:
+                break
+            track_id = entry["track"]["track_id"]
+            artist = entry["artist_key"]
+            region = entry["region"]
+            if track_id in picked_ids:
+                continue
+            if (
+                per_cluster_cap is not None
+                and niche_cluster_counts.get(region, 0) >= per_cluster_cap
+            ):
+                continue
+            if artist and artist_counts.get(artist, 0) >= artist_cap:
+                continue
+            if (
+                respect_piano_cap
+                and entry["is_piano_calm"]
+                and piano_calm_count >= max_piano_calm
+            ):
+                continue
+
+            picked_ids.add(track_id)
+            if artist:
+                artist_counts[artist] = artist_counts.get(artist, 0) + 1
+            if entry["is_piano_calm"]:
+                piano_calm_count += 1
+            if region.startswith("niche:"):
+                niche_cluster_counts[region] = niche_cluster_counts.get(region, 0) + 1
+            dest.append(entry)
+
+    # Keep the same region order during the first pass, top-up and final mix.
+    core_pools = (
+        ("ru", ru_items, target_ru),
+        ("intl", intl_items, target_intl),
+        ("user_niche", user_niche_items, max_user_niche),
+    )
+    buckets: dict[str, list[dict[str, Any]]] = {}
+    for region, pool, quota in core_pools:
+        buckets[region] = []
+        _fill_from_pool(pool, buckets[region], quota, artist_cap=1)
+
+    picked_niche: list[dict[str, Any]] = []
+    if max_niche_total > 0:
+        _fill_from_pool(
+            niche_items,
+            picked_niche,
+            max_niche_total,
+            artist_cap=1,
+            per_cluster_cap=max_niche_total,
+        )
+
+    # Only the core pools can exceed their initial quotas.
+    for artist_cap, respect_piano in (
+        (1, True),
+        (max_per_artist, True),
+        (max_per_artist, False),
+    ):
+        while len(picked_ids) < safe_limit:
+            before = len(picked_ids)
+            for region, pool, _ in core_pools:
+                if len(picked_ids) >= safe_limit:
+                    break
+                picked = buckets[region]
+                _fill_from_pool(
+                    pool,
+                    picked,
+                    len(picked) + 1,
+                    artist_cap=artist_cap,
+                    respect_piano_cap=respect_piano,
+                )
+            if len(picked_ids) == before:
+                break
+
+    # Recalculate the niche cap for a partially filled wave.
+    core_count = sum(len(picked) for picked in buckets.values())
+    if core_count > 0 and picked_niche:
+        allowed_for_size = min(2, int((core_count + len(picked_niche)) * 0.15))
+        if core_count >= 6:
+            allowed_for_size = max(1, allowed_for_size)
+        if len(picked_niche) > allowed_for_size:
+            picked_niche = picked_niche[:allowed_for_size]
+    elif core_count == 0 and not picked_niche and niche_items:
+        # Extreme fallback only if literally zero RU/INTL candidates exist anywhere
+        _fill_from_pool(
+            niche_items,
+            picked_niche,
+            min(safe_limit, len(niche_items)),
+            artist_cap=max_per_artist,
+            respect_piano_cap=False,
+        )
+
+    buckets = {region: tracks for region, tracks in buckets.items() if tracks}
+    for entry in picked_niche:
+        buckets.setdefault(entry["region"], []).append(entry)
+
+    return _interleave_wave_tracks(buckets, safe_limit)
+
+
 _mood_categories_cache: _TTLLRUCache[str, list[dict[str, str]]] = _TTLLRUCache(
     maxsize=16, ttl=YTMUSIC_MOOD_CATEGORIES_TTL_SECONDS
+)
+_mood_playlist_ids_cache: _TTLLRUCache[str, list[str]] = _TTLLRUCache(
+    maxsize=64, ttl=YTMUSIC_MOOD_PLAYLIST_IDS_TTL_SECONDS
+)
+_mood_playlist_tracks_cache: _TTLLRUCache[
+    str, list[tuple[dict[str, Any], bool]]
+] = _TTLLRUCache(
+    maxsize=512, ttl=YTMUSIC_MOOD_PLAYLIST_TRACKS_TTL_SECONDS
 )
 
 _AGGREGATOR_ARTIST_RE = re.compile(
@@ -3788,30 +4865,34 @@ class _WaveCollector:
             self.seen_ids.add(track_id)
             if key:
                 self.seen_titles.add(key)
-            self.tracks.append(
-                {
-                    "track_id": track_id,
-                    "title": str(track.get("title") or "").strip(),
-                    "artist": str(track.get("artist") or "").strip(),
-                    "duration": _coerce_duration(track.get("duration")),
-                    "thumbnail": _normalize_thumbnail_url(
-                        str(track.get("thumbnail") or "").strip()
-                    ),
-                }
-            )
+            self.tracks.append(_catalog_track(track, track_id))
             added += 1
             if self.is_full:
                 break
         return added
 
 
+def _resolve_mood_wave_location() -> str:
+    """Return an explicitly configured mood-wave country code, if any."""
+    for key in ("YTMUSIC_MOOD_COUNTRY", "YTMUSIC_WAVE_COUNTRY", "YTMUSIC_LOCATION"):
+        code = _normalize_ytmusic_location(_read_config_env_value(key))
+        if code:
+            return code
+    return ""
+
+
+def _mood_cache_scope(location: str | None = None) -> tuple[str, str, str]:
+    loc = _normalize_ytmusic_location(location)
+    language = _get_ytmusic_language()
+    scope = f"{language}:{loc or 'default'}"
+    return language, loc, scope
+
+
 def _get_mood_categories_sync(
     location: str | None = None,
 ) -> list[dict[str, str]]:
-    loc = _normalize_ytmusic_location(location)
-    language = _get_ytmusic_language()
-    cache_key = f"{language}:{loc}" if loc else language
-    cached = _mood_categories_cache.get(cache_key)
+    _, loc, scope = _mood_cache_scope(location)
+    cached = _mood_categories_cache.get(scope)
     if cached is not None:
         return list(cached)
 
@@ -3838,7 +4919,7 @@ def _get_mood_categories_sync(
             flattened.append({"title": title, "params": params})
 
     if flattened:
-        _mood_categories_cache.set(cache_key, flattened)
+        _mood_categories_cache.set(scope, flattened)
     return list(flattened)
 
 
@@ -3851,20 +4932,25 @@ def _keyword_matches_category_title(keyword: str, title_lower: str) -> bool:
                 flags=re.UNICODE,
             )
         )
-    return keyword in title_lower
+    return bool(
+        re.search(
+            rf"(?<!\w){re.escape(keyword)}",
+            title_lower,
+            flags=re.UNICODE,
+        )
+    )
 
 
 def _match_mood_categories(
     categories: list[dict[str, str]],
     vibe: str,
-    *,
-    allow_random_fallback: bool = True,
 ) -> list[dict[str, str]]:
     keywords = _MOOD_CATEGORY_KEYWORDS.get(vibe) or ()
-    scored: list[tuple[int, float, dict[str, str]]] = []
+    scored: list[tuple[int, int, dict[str, str]]] = []
 
-    for cat in categories:
-        title_lower = str(cat.get("title") or "").lower().replace("ё", "е")
+    for cat_idx, cat in enumerate(categories):
+        raw_title = str(cat.get("title") or "")
+        title_lower = raw_title.lower().replace("ё", "е")
         if not title_lower:
             continue
         best_rank: int | None = None
@@ -3873,21 +4959,25 @@ def _match_mood_categories(
                 best_rank = idx
                 break
         if best_rank is not None:
-            scored.append((best_rank, random.random(), cat))
+            scored.append((best_rank, cat_idx, cat))
 
     scored.sort(key=lambda item: (item[0], item[1]))
-    matched = [item[2] for item in scored]
-    if matched:
-        return matched
-    if allow_random_fallback and categories:
-        shuffled = list(categories)
-        random.shuffle(shuffled)
-        return shuffled[:3]
-    return []
+    return [item[2] for item in scored]
+
+
+def _matches_mood_playlist(title: str, vibe: str) -> bool:
+    return bool(
+        _MOOD_PLAYLIST_MATCH_RE[vibe].search(title)
+        and not _MOOD_PLAYLIST_OTHER_GENRES_RE.search(title)
+        and not _MOOD_PLAYLIST_REGIONAL_EXCLUDE_RE.search(title)
+        and not _MOOD_PLAYLIST_NON_MUSIC_RE.search(title)
+        and not _MOOD_UNSUITABLE_RE.search(title)
+        and not _WAVE_TRACK_NEGATIVE_RE[vibe].search(title)
+    )
 
 
 def _fetch_ytmusic_mood_playlists_sync(
-    params: str, location: str | None = None
+    params: str, vibe: str, location: str | None = None
 ) -> list[str]:
     call_kwargs: dict[str, Any] = {}
     loc = _normalize_ytmusic_location(location)
@@ -3897,14 +4987,69 @@ def _fetch_ytmusic_mood_playlists_sync(
     if not isinstance(raw, list):
         return []
     playlist_ids: list[str] = []
+    seen_pids: set[str] = set()
     for item in raw:
         if not isinstance(item, Mapping):
             continue
+        title = str(item.get("title") or "").strip()
+        if not _matches_mood_playlist(title, vibe):
+            continue
         pid = str(item.get("playlistId") or "").strip()
-        if pid and pid not in playlist_ids:
+        # YouTube Music editorial playlists on the mood shelves use RDCL IDs.
+        if pid.startswith("RDCL") and pid not in seen_pids:
+            seen_pids.add(pid)
             playlist_ids.append(pid)
-    random.shuffle(playlist_ids)
+            if len(playlist_ids) >= MOOD_WAVE_MAX_PLAYLISTS_PER_CATEGORY:
+                break
     return playlist_ids
+
+
+def _ytmusic_mood_item_to_track(
+    item: Mapping[str, Any],
+) -> tuple[dict[str, Any], bool] | None:
+    """Parse a YTMusic item for mood waves with strict structural filtering."""
+    if item.get("podcast") or item.get("isAvailable") is False:
+        return None
+    video_type = str(item.get("videoType") or "").strip()
+    if video_type in _MOOD_EXCLUDED_VIDEO_TYPES:
+        return None
+
+    video_id = str(item.get("videoId") or "").strip()
+    title = str(item.get("title") or "").strip()
+    if not video_id or not title:
+        return None
+    if TITLE_EXCLUDE_RE.search(title):
+        return None
+
+    duration = _parse_ytmusic_duration(item)
+    if not (MOOD_WAVE_MIN_TRACK_SECONDS <= duration <= MOOD_WAVE_MAX_TRACK_SECONDS):
+        return None
+
+    artist = _extract_yt_artist(item)
+    if not artist:
+        author = item.get("author")
+        if isinstance(author, Mapping):
+            artist = _strip_topic_suffix(str(author.get("name") or "").strip())
+        elif isinstance(author, str):
+            artist = _strip_topic_suffix(author.strip())
+
+    album = item.get("album")
+    album_name = album.get("name") if isinstance(album, Mapping) else album
+    metadata = f"{artist} {title} {album_name or ''}"
+    if (
+        _MOOD_UNSUITABLE_RE.search(metadata)
+        or _MOOD_PLAYLIST_NON_MUSIC_RE.search(metadata)
+    ):
+        return None
+
+    track = {
+        "track_id": video_id,
+        "title": title,
+        "artist": artist,
+        "duration": duration,
+        "thumbnail": _best_thumbnail(item),
+    }
+    return track, video_type == "MUSIC_VIDEO_TYPE_ATV"
 
 
 def _parse_ytmusic_playlist_tracks(payload: Any) -> list[dict[str, Any]]:
@@ -3961,191 +5106,227 @@ def _fetch_ytmusic_playlist_tracks_sync(
     return []
 
 
-async def _fetch_deezer_mood_radio_tracks(
-    vibe: str, limit: int, timeout: float
-) -> list[dict[str, Any]]:
-    if limit <= 0 or timeout <= 0 or _is_shutting_down():
+def _parse_mood_playlist_items(
+    payload: Any,
+) -> list[tuple[dict[str, Any], bool]]:
+    if not isinstance(payload, Mapping):
         return []
-    deadline = time.monotonic() + timeout
-    try:
-        rem = deadline - time.monotonic()
-        if rem <= 0:
-            return []
-        payload = await asyncio.wait_for(
-            _deezer_get_json(
-                "https://api.deezer.com/radio",
-                timeout=min(8.0, rem),
-            ),
-            timeout=min(10.0, rem),
-        )
-    except asyncio.CancelledError:
-        raise
-    except Exception:
-        logger.debug("Deezer radio list fetch failed", exc_info=True)
+    author = payload.get("author")
+    name = author.get("name") if isinstance(author, Mapping) else author
+    if name and " ".join(str(name).casefold().split()) != "youtube music":
+        return []
+    raw_tracks = payload.get("tracks")
+    if not isinstance(raw_tracks, list):
         return []
 
-    stations = payload.get("data")
-    if not isinstance(stations, list) or not stations:
-        return []
-
-    keywords = _MOOD_CATEGORY_KEYWORDS.get(vibe) or ()
-    matched_ids: list[tuple[int, float, int]] = []
-    fallback_ids: list[int] = []
-
-    for station in stations:
-        if not isinstance(station, Mapping):
+    items: list[tuple[dict[str, Any], bool]] = []
+    seen_ids: set[str] = set()
+    for raw_item in raw_tracks:
+        if not isinstance(raw_item, Mapping):
             continue
-        raw_id = station.get("id")
-        try:
-            radio_id = int(raw_id)  # type: ignore[arg-type]
-        except (TypeError, ValueError):
+        parsed = _ytmusic_mood_item_to_track(raw_item)
+        if not parsed:
             continue
-        fallback_ids.append(radio_id)
-        title_lower = str(station.get("title") or "").lower().replace("ё", "е")
-        for idx, kw in enumerate(keywords):
-            if _keyword_matches_category_title(kw, title_lower):
-                matched_ids.append((idx, random.random(), radio_id))
+        track, is_atv = parsed
+        tid = track["track_id"]
+        if tid in seen_ids:
+            continue
+        seen_ids.add(tid)
+        items.append((track, is_atv))
+    return items
+
+
+def _get_mood_playlist_tracks_sync(
+    playlist_id: str, location: str | None = None
+) -> list[tuple[dict[str, Any], bool]]:
+    _, loc, scope = _mood_cache_scope(location)
+    cache_key = f"{playlist_id}:{scope}"
+    cached = _mood_playlist_tracks_cache.get(cache_key)
+    if cached is not None:
+        return [(dict(track), is_atv) for track, is_atv in cached]
+
+    call_kwargs: dict[str, Any] = {"limit": MOOD_WAVE_PLAYLIST_FETCH_LIMIT}
+    if loc:
+        call_kwargs["location"] = loc
+    payload = _ytmusic_call_sync("get_playlist", playlist_id, **call_kwargs)
+    items = _parse_mood_playlist_items(payload)
+    if not items and not loc and payload is None and not _is_shutting_down():
+        for region in _get_wave_regions():
+            if _is_shutting_down():
+                break
+            try:
+                fallback_payload = _ytmusic_call_sync(
+                    "get_playlist",
+                    playlist_id,
+                    limit=MOOD_WAVE_PLAYLIST_FETCH_LIMIT,
+                    location=region,
+                )
+            except Exception:
+                continue
+            items = _parse_mood_playlist_items(fallback_payload)
+            if items:
                 break
 
-    matched_ids.sort(key=lambda item: (item[0], item[1]))
-    chosen_ids = [item[2] for item in matched_ids[:4]]
-    if not chosen_ids and fallback_ids:
-        random.shuffle(fallback_ids)
-        chosen_ids = fallback_ids[:3]
-
-    async def _fetch_station(radio_id: int) -> list[dict[str, Any]]:
-        rem = deadline - time.monotonic()
-        if rem <= 0 or _is_shutting_down():
-            return []
-        try:
-            res = await _deezer_get_json(
-                f"https://api.deezer.com/radio/{radio_id}/tracks",
-                params={"limit": max(limit * 2, 30)},
-                timeout=min(8.0, rem),
-            )
-        except asyncio.CancelledError:
-            raise
-        except Exception:
-            return []
-        data = res.get("data")
-        if not isinstance(data, list):
-            return []
-        out: list[dict[str, Any]] = []
-        for item in data:
-            if not isinstance(item, Mapping):
-                continue
-            track = _deezer_item_to_track(
-                item,
-                min_seconds=WAVE_MIN_TRACK_SECONDS,
-                max_seconds=WAVE_MAX_TRACK_SECONDS,
-            )
-            if track:
-                out.append(track)
-        return out
-
-    rem = deadline - time.monotonic()
-    if rem <= 0 or _is_shutting_down():
-        return []
-    try:
-        batches = await asyncio.wait_for(
-            asyncio.gather(
-                *(_fetch_station(rid) for rid in chosen_ids),
-                return_exceptions=True,
-            ),
-            timeout=rem,
+    if items:
+        _mood_playlist_tracks_cache.set(
+            cache_key, [(dict(track), is_atv) for track, is_atv in items]
         )
-    except asyncio.CancelledError:
-        raise
-    except Exception:
-        return []
+    return [(dict(track), is_atv) for track, is_atv in items]
 
-    tracks: list[dict[str, Any]] = []
-    for batch in batches:
+
+def _mood_primary_artist_key(track: Mapping[str, Any]) -> str:
+    parsed_artist = _parse_favorite_item(track)["artist"]
+    raw_artist = parsed_artist or str(track.get("artist") or "")
+    primary = raw_artist.split(",", 1)[0].strip().lower()
+    return primary
+
+
+def _interleave_playlist_buckets(
+    buckets: list[list[tuple[dict[str, Any], bool]]],
+) -> list[tuple[dict[str, Any], bool]]:
+    active = [list(bucket) for bucket in buckets if bucket]
+    random.shuffle(active)
+    return _round_robin(active)
+
+
+def _avoid_adjacent_same_artist(
+    tracks: list[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    ordered = list(tracks)
+    n = len(ordered)
+    for i in range(1, n):
+        prev_key = _mood_primary_artist_key(ordered[i - 1])
+        cur_key = _mood_primary_artist_key(ordered[i])
+        if not prev_key or cur_key != prev_key:
+            continue
+        for j in range(i + 1, n):
+            cand_key = _mood_primary_artist_key(ordered[j])
+            if cand_key != prev_key:
+                ordered[i], ordered[j] = ordered[j], ordered[i]
+                break
+    return ordered
+
+
+def _select_mood_candidates(
+    atv_pool: list[tuple[dict[str, Any], bool]],
+    other_pool: list[tuple[dict[str, Any], bool]],
+    limit: int,
+    *,
+    seen_ids: set[str],
+    seen_titles: set[str],
+    artist_counts: dict[str, int],
+    selected: list[dict[str, Any]],
+) -> None:
+    for artist_cap in (1, MOOD_WAVE_MAX_TRACKS_PER_ARTIST):
+        if len(selected) >= limit:
+            break
+        for pool in (atv_pool, other_pool):
+            for track, _ in pool:
+                if len(selected) >= limit:
+                    break
+                tid = track["track_id"]
+                if tid in seen_ids:
+                    continue
+                title_key = _song_title_key(track)
+                if _is_duplicate_title(title_key, seen_titles):
+                    continue
+                artist_key = _mood_primary_artist_key(track)
+                if artist_key and artist_counts.get(artist_key, 0) >= artist_cap:
+                    continue
+                seen_ids.add(tid)
+                if title_key:
+                    seen_titles.add(title_key)
+                if artist_key:
+                    artist_counts[artist_key] = artist_counts.get(artist_key, 0) + 1
+                selected.append(dict(track))
+
+
+def _successful_batches(
+    results: Iterable[list[_T] | BaseException],
+) -> Iterable[list[_T]]:
+    """Allow a failed source to be skipped, but propagate task cancellation."""
+    for batch in results:
         if isinstance(batch, asyncio.CancelledError):
             raise batch
         if isinstance(batch, list):
-            tracks.extend(batch)
-    random.shuffle(tracks)
-    return tracks
+            yield batch
 
 
-async def _collect_ytmusic_mood_tracks_for_region(
-    region: str,
-    matched_cats: list[dict[str, str]],
-    collector: _WaveCollector,
-    seen_playlist_ids: set[str],
-    remaining_budget: Callable[[], float],
-) -> None:
-    playlist_ids: list[str] = []
+async def _mood_playlist_ids(
+    vibe: str, location: str | None, deadline: float
+) -> list[str]:
+    """Return a private copy of the IDs so callers can shuffle them safely."""
+    _, _, scope = _mood_cache_scope(location)
+    cache_key = f"{vibe}:{scope}"
+    cached = _mood_playlist_ids_cache.get(cache_key)
+    if cached is not None:
+        return list(cached)
 
-    for cat in matched_cats[:4]:
-        rem = remaining_budget()
-        if rem <= 2.0 or len(playlist_ids) >= 8 or _is_shutting_down():
-            break
-        try:
-            pids = await asyncio.wait_for(
-                _run_in_ytmusic_pool(
-                    _fetch_ytmusic_mood_playlists_sync,
-                    cat["params"],
-                    region,
-                ),
-                timeout=min(WAVE_CALL_TIMEOUT_SECONDS, rem),
-            )
-            for pid in pids:
-                if pid not in seen_playlist_ids and pid not in playlist_ids:
-                    playlist_ids.append(pid)
-        except asyncio.CancelledError:
-            raise
-        except Exception:
-            logger.debug(
-                "Не удалось получить плейлисты настроения %r (region=%s)",
-                cat.get("title"),
-                region,
-                exc_info=True,
-            )
+    budget = deadline - time.monotonic()
+    if budget <= 1.0 or _is_shutting_down():
+        raise AudioServiceError(
+            f"Не удалось собрать волну для вайба {vibe!r}"
+        )
+    try:
+        categories = await asyncio.wait_for(
+            _run_in_ytmusic_pool(_get_mood_categories_sync, location),
+            timeout=min(WAVE_CALL_TIMEOUT_SECONDS, budget),
+        )
+    except asyncio.CancelledError:
+        raise
+    except Exception as exc:
+        logger.debug(
+            "YTMusic get_mood_categories failed for %r", vibe, exc_info=True
+        )
+        raise AudioServiceError(
+            f"Не удалось получить категории настроений для {vibe!r}"
+        ) from exc
 
-    if not playlist_ids or _is_shutting_down():
-        return
+    matched_categories = _match_mood_categories(categories, vibe)
+    if not matched_categories:
+        raise AudioServiceError(
+            f"Не найдены категории YouTube Music для вайба {vibe!r}"
+        )
 
-    random.shuffle(playlist_ids)
     sem = asyncio.Semaphore(WAVE_CONCURRENCY_LIMIT)
 
-    async def _load_playlist(pid: str) -> list[dict[str, Any]]:
+    async def _load_category(params: str) -> list[str]:
         async with sem:
-            rem = remaining_budget()
-            if rem <= 0 or _is_shutting_down():
+            remaining = deadline - time.monotonic()
+            if remaining <= 1.0 or _is_shutting_down():
                 return []
             return await asyncio.wait_for(
                 _run_in_ytmusic_pool(
-                    _fetch_ytmusic_playlist_tracks_sync, pid, 40, region
+                    _fetch_ytmusic_mood_playlists_sync,
+                    params,
+                    vibe,
+                    location,
                 ),
-                timeout=min(WAVE_CALL_TIMEOUT_SECONDS, rem),
+                timeout=min(WAVE_CALL_TIMEOUT_SECONDS, remaining),
             )
 
-    for start in range(0, min(len(playlist_ids), 8), 3):
-        if (
-            collector.is_full
-            or _is_shutting_down()
-            or remaining_budget() <= 2.0
-        ):
-            break
-        chunk = playlist_ids[start : start + 3]
-        seen_playlist_ids.update(chunk)
-        batches = await asyncio.gather(
-            *(_load_playlist(pid) for pid in chunk),
-            return_exceptions=True,
-        )
-        for batch in batches:
-            if isinstance(batch, asyncio.CancelledError):
-                raise batch
-            if isinstance(batch, list):
-                collector.add_batch(batch, allow_unknown_duration=True)
-                if collector.is_full:
-                    break
+    batches = await asyncio.gather(
+        *(_load_category(cat["params"]) for cat in matched_categories),
+        return_exceptions=True,
+    )
+
+    # Keep the first occurrence across categories in provider order.
+    all_ids = (pid for batch in _successful_batches(batches) for pid in batch)
+    playlist_ids = list(dict.fromkeys(all_ids))
+    if playlist_ids:
+        _mood_playlist_ids_cache.set(cache_key, list(playlist_ids))
+    return playlist_ids
 
 
-async def get_wave_by_mood(vibe: str, limit: int = 15) -> list[dict[str, Any]]:
-    """Build a mood wave dynamically from YT Music mood playlists (RU -> BY -> US) with Deezer radio fallback."""
+async def get_wave_by_mood(
+    vibe: str,
+    limit: int = 15,
+    *,
+    favorites: Iterable[Mapping[str, Any]] | None = None,
+    exclude_ids: Iterable[str] | None = None,
+) -> list[dict[str, Any]]:
+    """Build a mood wave exclusively from official YouTube Music mood categories/playlists."""
+    del favorites  # Mood wave is purely mood-driven rather than history/taste-driven.
     cleaned_vibe = str(vibe or "").strip().lower()
     if cleaned_vibe not in _SUPPORTED_WAVE_MOODS:
         raise AudioServiceError(f"Неизвестный вайб волны: {vibe!r}")
@@ -4153,127 +5334,79 @@ async def get_wave_by_mood(vibe: str, limit: int = 15) -> list[dict[str, Any]]:
     if _is_shutting_down():
         raise AudioServiceError("Сервис аудио завершает работу")
 
-    try:
-        safe_limit = int(limit)
-    except (TypeError, ValueError):
-        safe_limit = 15
-    safe_limit = max(1, min(safe_limit, MAX_SEARCH_RESULTS))
+    safe_limit = _result_limit(limit, default=15)
 
     deadline = time.monotonic() + WAVE_TOTAL_TIMEOUT_SECONDS
 
-    def _remaining_budget() -> float:
-        return deadline - time.monotonic()
+    location = _resolve_mood_wave_location() or None
+    playlist_ids = await _mood_playlist_ids(cleaned_vibe, location, deadline)
+    if not playlist_ids:
+        raise AudioServiceError(
+            f"Не найдены официальные плейлисты для вайба {cleaned_vibe!r}"
+        )
 
-    collector = _WaveCollector(safe_limit)
-    regions = _get_wave_regions()
-    seen_playlist_ids: set[str] = set()
-    matched_any_region = False
-    unmatched_regions: list[tuple[str, list[dict[str, str]]]] = []
+    async def _load_playlist(pid: str) -> list[tuple[dict[str, Any], bool]]:
+        remaining = deadline - time.monotonic()
+        if remaining <= 1.0 or _is_shutting_down():
+            return []
+        return await asyncio.wait_for(
+            _run_in_ytmusic_pool(_get_mood_playlist_tracks_sync, pid, location),
+            timeout=min(WAVE_CALL_TIMEOUT_SECONDS, remaining),
+        )
 
-    # 1. Primary source: live YT Music mood categories -> playlists -> tracks (RU -> BY -> US)
-    for region in regions:
-        rem = _remaining_budget()
-        if collector.is_full or _is_shutting_down() or rem <= 2.0:
+    seen_ids = {str(x).strip() for x in (exclude_ids or ()) if str(x).strip()}
+    seen_titles: set[str] = set()
+    artist_counts: dict[str, int] = {}
+    selected: list[dict[str, Any]] = []
+
+    # Refill only from other matching editorial playlists. Limit both the
+    # number of requests and the total wait when playlists fail or run out.
+    random.shuffle(playlist_ids)
+    batch_size = WAVE_CONCURRENCY_LIMIT
+    max_fetches = min(len(playlist_ids), batch_size * MOOD_WAVE_MAX_PLAYLIST_BATCHES)
+    for start in range(0, max_fetches, batch_size):
+        if (
+            len(selected) >= safe_limit
+            or deadline - time.monotonic() <= 1.0
+            or _is_shutting_down()
+        ):
             break
-        try:
-            categories = await asyncio.wait_for(
-                _run_in_ytmusic_pool(_get_mood_categories_sync, region),
-                timeout=min(WAVE_CALL_TIMEOUT_SECONDS, rem),
-            )
-            matched_cats = _match_mood_categories(
-                categories, cleaned_vibe, allow_random_fallback=False
-            )
-            if not matched_cats:
-                if categories:
-                    unmatched_regions.append((region, categories))
+        batches = await asyncio.gather(
+            *(_load_playlist(pid) for pid in playlist_ids[start : start + batch_size]),
+            return_exceptions=True,
+        )
+        buckets = []
+        for batch in _successful_batches(batches):
+            if not batch:
                 continue
-            matched_any_region = True
-            await _collect_ytmusic_mood_tracks_for_region(
-                region,
-                matched_cats,
-                collector,
-                seen_playlist_ids,
-                _remaining_budget,
-            )
-        except asyncio.CancelledError:
-            raise
-        except Exception:
-            logger.debug(
-                "YTMusic mood wave %r failed for region %s, trying next region",
-                cleaned_vibe,
-                region,
-                exc_info=True,
-            )
+            # Cached playlist tracks are shared across moods.
+            matches = [
+                (track, is_atv)
+                for track, is_atv in batch
+                if track["track_id"] not in seen_ids
+                and _track_matches_mood(track, cleaned_vibe)
+            ]
+            random.shuffle(matches)
+            buckets.append(matches)
 
-    # 2. Fallback / top-up: live Deezer radio stations
-    rem = _remaining_budget()
-    if not collector.is_full and not _is_shutting_down() and rem > 1.5:
-        try:
-            deezer_tracks = await asyncio.wait_for(
-                _fetch_deezer_mood_radio_tracks(
-                    cleaned_vibe,
-                    collector.remaining + 10,
-                    timeout=rem,
-                ),
-                timeout=rem,
-            )
-            collector.add_batch(deezer_tracks)
-        except asyncio.CancelledError:
-            raise
-        except Exception:
-            logger.debug(
-                "Deezer mood radio fallback failed for %r",
-                cleaned_vibe,
-                exc_info=True,
-            )
+        pool = _interleave_playlist_buckets(buckets)
+        _select_mood_candidates(
+            [entry for entry in pool if entry[1]],
+            [entry for entry in pool if not entry[1]],
+            safe_limit,
+            seen_ids=seen_ids,
+            seen_titles=seen_titles,
+            artist_counts=artist_counts,
+            selected=selected,
+        )
 
-    # 3. Last-resort random category fallback only when no region had any vibe match
-    # and neither matched YTMusic categories nor Deezer produced tracks.
-    if (
-        not matched_any_region
-        and not collector.tracks
-        and unmatched_regions
-        and not _is_shutting_down()
-        and _remaining_budget() > 2.0
-    ):
-        for region, categories in unmatched_regions:
-            if (
-                collector.is_full
-                or _is_shutting_down()
-                or _remaining_budget() <= 2.0
-            ):
-                break
-            fallback_cats = _match_mood_categories(
-                categories, cleaned_vibe, allow_random_fallback=True
-            )
-            if not fallback_cats:
-                continue
-            try:
-                await _collect_ytmusic_mood_tracks_for_region(
-                    region,
-                    fallback_cats,
-                    collector,
-                    seen_playlist_ids,
-                    _remaining_budget,
-                )
-            except asyncio.CancelledError:
-                raise
-            except Exception:
-                logger.debug(
-                    "YTMusic random category fallback failed for %r (region=%s)",
-                    cleaned_vibe,
-                    region,
-                    exc_info=True,
-                )
-
-    if not collector.tracks:
+    if not selected:
         raise AudioServiceError(
             f"Не удалось собрать волну для вайба {cleaned_vibe!r}"
         )
 
-    tracks = list(collector.tracks)
-    random.shuffle(tracks)
-    return tracks
+    random.shuffle(selected)
+    return _avoid_adjacent_same_artist(selected)[:safe_limit]
 
 
 def _fetch_ytmusic_watch_radio_sync(
@@ -4529,332 +5662,374 @@ async def _fetch_deezer_artist_radio_tracks(
     return tracks
 
 
-async def get_wave_personalized(
-    favorites: list[dict[str, Any]] | None, limit: int = 15
-) -> list[dict[str, Any]]:
-    """Build a personalized wave via YT Music radio/related, Deezer artist radio, and live top-up."""
-    if _is_shutting_down():
-        raise AudioServiceError("Сервис аудио завершает работу")
+@dataclass(slots=True)
+class _PersonalizedWave:
+    """Candidate sources share one deadline, exclusions and collection order."""
 
-    try:
-        safe_limit = int(limit)
-    except (TypeError, ValueError):
-        safe_limit = 15
-    safe_limit = max(1, min(safe_limit, MAX_SEARCH_RESULTS))
+    limit: int
+    deadline: float
+    excluded_ids: set[str]
+    ranked_artists: list[str]
+    candidates: list[dict[str, Any]] = field(default_factory=list)
+    seed_ids: list[str] = field(default_factory=list)
+    history_tracks: list[dict[str, Any]] = field(default_factory=list)
 
-    deadline = time.monotonic() + WAVE_TOTAL_TIMEOUT_SECONDS
+    def remaining(self) -> float:
+        return self.deadline - time.monotonic()
 
-    def _remaining_budget() -> float:
-        return deadline - time.monotonic()
+    def add(
+        self, items: Iterable[Mapping[str, Any]], source_id: str, score: float
+    ) -> None:
+        for track in items:
+            self.candidates.append(
+                {"track": track, "source_id": source_id, "score": score}
+            )
 
-    fav_list = [f for f in (favorites or []) if isinstance(f, Mapping)]
-    parsed = [_parse_favorite_item(f) for f in fav_list]
-
-    artist_freq: dict[str, int] = {}
-    artist_display: dict[str, str] = {}
-    for p in parsed:
-        name = p["artist"]
-        if not name:
-            continue
-        key = name.lower()
-        artist_freq[key] = artist_freq.get(key, 0) + 1
-        artist_display.setdefault(key, name)
-
-    ranked_artists = [
-        artist_display[k]
-        for k, _ in sorted(
-            artist_freq.items(), key=lambda item: -item[1]
-        )
-    ]
-
-    favorite_titles = {
-        _normalize_song_title(p["title"]) for p in parsed if p["title"]
-    }
-    favorite_titles.update(
-        _normalize_song_title(f.get("title")) for f in fav_list
-    )
-    favorite_titles.discard("")
-
-    favorite_ids = {
-        str(f.get("track_id") or "").strip()
-        for f in fav_list
-        if f.get("track_id")
-    }
-
-    collector = _WaveCollector(
-        safe_limit,
-        favorite_ids=favorite_ids,
-        favorite_titles=favorite_titles,
-    )
-
-    history_tracks: list[dict[str, Any]] = []
-    if fav_list and not _is_shutting_down() and _remaining_budget() > 2.0:
-        seed_candidates = _select_weighted_favorite_seeds(fav_list, max_seeds=6)
-        yt_seed_ids: list[str] = []
-
-        for seed in seed_candidates:
-            if (
-                len(yt_seed_ids) >= 4
-                or _is_shutting_down()
-                or _remaining_budget() <= 5.0
-            ):
-                break
-            tid = seed["track_id"]
-            if tid.startswith("deezer:"):
-                raw_deezer_id = tid.split(":", 1)[1].strip()
-                cached_yt = _deezer_to_yt_cache.get(raw_deezer_id)
-                if cached_yt:
-                    if cached_yt not in yt_seed_ids:
-                        yt_seed_ids.append(cached_yt)
-                    continue
-                try:
-                    resolved_yt, _ = await asyncio.wait_for(
-                        _resolve_deezer_to_youtube_id(
-                            raw_deezer_id,
-                            hint_artist=seed["artist"],
-                            hint_title=seed["title"],
-                            hint_duration=seed["duration"],
-                        ),
-                        timeout=min(8.0, _remaining_budget()),
-                    )
-                    if resolved_yt and resolved_yt not in yt_seed_ids:
-                        yt_seed_ids.append(resolved_yt)
-                except asyncio.CancelledError:
-                    raise
-                except Exception:
-                    continue
-            else:
-                if tid not in yt_seed_ids:
-                    yt_seed_ids.append(tid)
-
-        history_queries: list[str] = []
-        for fav in fav_list:
-            if str(fav.get("track_id") or "").strip():
+    def valid_count(self) -> int:
+        seen_ids = set(self.excluded_ids)
+        count = 0
+        for candidate in self.candidates:
+            track = candidate["track"]
+            track_id = str(track.get("track_id") or "").strip()
+            if not track_id or track_id in seen_ids:
                 continue
-            raw_q = " ".join(
-                part
-                for part in (
-                    str(fav.get("artist") or "").strip(),
-                    str(fav.get("title") or "").strip(),
-                )
-                if part
-            )
-            if raw_q and raw_q not in history_queries:
-                history_queries.append(raw_q)
+            if not _is_wave_track(track, allow_unknown_duration=True):
+                continue
+            seen_ids.add(track_id)
+            count += 1
+        return count
 
-        if (
-            history_queries
-            and len(yt_seed_ids) < 4
-            and not _is_shutting_down()
-            and _remaining_budget() > 3.0
-        ):
-            async def _resolve_history_query(query: str) -> list[dict[str, Any]]:
-                rem = _remaining_budget()
-                if rem <= 1.0 or _is_shutting_down():
-                    return []
-                try:
-                    return await asyncio.wait_for(
-                        search_tracks(query, limit=4),
-                        timeout=min(10.0, rem),
-                    )
-                except asyncio.CancelledError:
-                    raise
-                except Exception:
-                    return []
-
-            hist_batches = await asyncio.gather(
-                *(_resolve_history_query(q) for q in history_queries[:3]),
-                return_exceptions=True,
-            )
-            known_artist_keys = {a.lower() for a in ranked_artists}
-            for batch in hist_batches:
-                if isinstance(batch, asyncio.CancelledError):
-                    raise batch
-                if not isinstance(batch, list):
-                    continue
-                for track in batch:
-                    if not isinstance(track, Mapping):
-                        continue
-                    history_tracks.append(dict(track))
-                    tid = str(track.get("track_id") or "").strip()
-                    if (
-                        tid
-                        and not tid.startswith("deezer:")
-                        and tid not in yt_seed_ids
-                        and len(yt_seed_ids) < 4
-                    ):
-                        yt_seed_ids.append(tid)
-                    artist_name = (
-                        _parse_favorite_item(track)["artist"]
-                        or str(track.get("artist") or "").strip()
-                    )
-                    if artist_name:
-                        akey = artist_name.lower()
-                        if akey not in known_artist_keys:
-                            known_artist_keys.add(akey)
-                            ranked_artists.append(artist_name)
-
-        related_browse_ids: list[str] = []
-        if yt_seed_ids and not _is_shutting_down() and _remaining_budget() > 2.0:
-            sem = asyncio.Semaphore(WAVE_CONCURRENCY_LIMIT)
-
-            async def _run_watch_radio(
-                vid: str,
-            ) -> tuple[list[dict[str, Any]], str | None]:
-                async with sem:
-                    rem = _remaining_budget()
-                    if rem <= 0 or _is_shutting_down():
-                        return [], None
-                    return await asyncio.wait_for(
-                        _run_in_ytmusic_pool(
-                            _fetch_ytmusic_watch_radio_sync, vid, 25
-                        ),
-                        timeout=min(WAVE_CALL_TIMEOUT_SECONDS, rem),
-                    )
-
-            radio_results = await asyncio.gather(
-                *(_run_watch_radio(vid) for vid in yt_seed_ids),
-                return_exceptions=True,
-            )
-            for res in radio_results:
-                if isinstance(res, asyncio.CancelledError):
-                    raise res
-                if isinstance(res, tuple):
-                    radio_tracks, related_id = res
-                    collector.add_batch(
-                        radio_tracks, allow_unknown_duration=True
-                    )
-                    if related_id and related_id not in related_browse_ids:
-                        related_browse_ids.append(related_id)
-
-        if (
-            not collector.is_full
-            and related_browse_ids
-            and not _is_shutting_down()
-            and _remaining_budget() > 2.0
-        ):
-            async def _run_related(
-                bid: str,
-            ) -> tuple[list[dict[str, Any]], list[str]]:
-                rem = _remaining_budget()
-                if rem <= 0 or _is_shutting_down():
-                    return [], []
-                return await asyncio.wait_for(
-                    _run_in_ytmusic_pool(_fetch_ytmusic_song_related_sync, bid),
-                    timeout=min(WAVE_CALL_TIMEOUT_SECONDS, rem),
-                )
-
-            related_results = await asyncio.gather(
-                *(_run_related(bid) for bid in related_browse_ids[:3]),
-                return_exceptions=True,
-            )
-            related_playlists: list[str] = []
-            for res in related_results:
-                if isinstance(res, asyncio.CancelledError):
-                    raise res
-                if isinstance(res, tuple):
-                    rel_tracks, rel_pids = res
-                    collector.add_batch(rel_tracks, allow_unknown_duration=True)
-                    for pid in rel_pids:
-                        if pid not in related_playlists:
-                            related_playlists.append(pid)
-
-            if (
-                not collector.is_full
-                and related_playlists
-                and not _is_shutting_down()
-                and _remaining_budget() > 2.0
-            ):
-                for pid in related_playlists[:2]:
-                    rem = _remaining_budget()
-                    if collector.is_full or _is_shutting_down() or rem <= 2.0:
-                        break
-                    try:
-                        pl_tracks = await asyncio.wait_for(
-                            _run_in_ytmusic_pool(
-                                _fetch_ytmusic_playlist_tracks_sync, pid, 30
-                            ),
-                            timeout=min(WAVE_CALL_TIMEOUT_SECONDS, rem),
-                        )
-                        collector.add_batch(
-                            pl_tracks, allow_unknown_duration=True
-                        )
-                    except asyncio.CancelledError:
-                        raise
-                    except Exception:
-                        continue
-
-    rem = _remaining_budget()
-    if (
-        not collector.is_full
-        and ranked_artists
-        and not _is_shutting_down()
-        and rem > 2.0
-    ):
-        try:
-            deezer_radio = await _fetch_deezer_artist_radio_tracks(
-                ranked_artists,
-                collector.remaining + 10,
-                timeout=rem,
-            )
-            collector.add_batch(deezer_radio)
-        except asyncio.CancelledError:
-            raise
-        except Exception:
-            logger.debug(
-                "Deezer artist radio fallback failed", exc_info=True
-            )
-
-    if not collector.is_full and history_tracks:
-        collector.add_batch(history_tracks, allow_unknown_duration=True)
-
-    rem = _remaining_budget()
-    if not collector.is_full and not _is_shutting_down() and rem > 2.0:
-        try:
-            trending_tracks = await asyncio.wait_for(
-                get_trending_tracks(limit=max(safe_limit, 25)),
-                timeout=min(15.0, rem),
-            )
-            shuffled_trending = list(trending_tracks)
-            random.shuffle(shuffled_trending)
-            collector.add_batch(shuffled_trending, allow_unknown_duration=True)
-        except asyncio.CancelledError:
-            raise
-        except Exception:
-            logger.debug(
-                "Trending top-up for personalized wave failed", exc_info=True
-            )
-
-    if not collector.is_full and not _is_shutting_down() and _remaining_budget() > 2.0:
-        moods = list(_SUPPORTED_WAVE_MOODS)
-        random.shuffle(moods)
-        for mood in moods:
-            rem = _remaining_budget()
-            if collector.is_full or _is_shutting_down() or rem <= 2.0:
+    async def load_favorite_seeds(self, favorites: list[Mapping[str, Any]]) -> None:
+        for seed in _select_weighted_favorite_seeds(favorites, max_seeds=6):
+            if len(self.seed_ids) >= 4 or _is_shutting_down() or self.remaining() <= 5.0:
                 break
+            track_id = seed["track_id"]
+            if not track_id.startswith("deezer:"):
+                if track_id not in self.seed_ids:
+                    self.seed_ids.append(track_id)
+                continue
+
+            deezer_id = track_id.split(":", 1)[1].strip()
+            cached_id = _deezer_to_yt_cache.get(deezer_id)
+            if cached_id:
+                if cached_id not in self.seed_ids:
+                    self.seed_ids.append(cached_id)
+                continue
             try:
-                mood_tracks = await asyncio.wait_for(
-                    get_wave_by_mood(
-                        mood, limit=min(MAX_SEARCH_RESULTS, collector.remaining + 8)
+                resolved_yt, _ = await asyncio.wait_for(
+                    _resolve_deezer_to_youtube_id(
+                        deezer_id,
+                        hint_artist=seed["artist"],
+                        hint_title=seed["title"],
+                        hint_duration=seed["duration"],
                     ),
-                    timeout=min(15.0, rem),
+                    timeout=min(8.0, self.remaining()),
                 )
-                collector.add_batch(mood_tracks, allow_unknown_duration=True)
+                if resolved_yt and resolved_yt not in self.seed_ids:
+                    self.seed_ids.append(resolved_yt)
             except asyncio.CancelledError:
                 raise
             except Exception:
                 continue
 
-    if not collector.is_full and _remaining_budget() <= 0:
+    async def load_history_seeds(self, favorites: list[Mapping[str, Any]]) -> None:
+        """Resolve history entries without IDs and retain tracks for later top-up."""
+        queries: list[str] = []
+        for favorite in favorites:
+            if str(favorite.get("track_id") or "").strip():
+                continue
+            artist = str(favorite.get("artist") or "").strip()
+            title = str(favorite.get("title") or "").strip()
+            query = " ".join(part for part in (artist, title) if part)
+            if query and query not in queries:
+                queries.append(query)
+
+        if (
+            not queries
+            or len(self.seed_ids) >= 4
+            or _is_shutting_down()
+            or self.remaining() <= 3.0
+        ):
+            return
+
+        async def _resolve_history_query(query: str) -> list[dict[str, Any]]:
+            remaining = self.remaining()
+            if remaining <= 1.0 or _is_shutting_down():
+                return []
+            try:
+                return await asyncio.wait_for(
+                    search_tracks(query, limit=4),
+                    timeout=min(10.0, remaining),
+                )
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                return []
+
+        hist_batches = await asyncio.gather(
+            *(_resolve_history_query(q) for q in queries[:3]),
+            return_exceptions=True,
+        )
+        known_artist_keys = {a.lower() for a in self.ranked_artists}
+        for batch in _successful_batches(hist_batches):
+            for track in batch:
+                if not isinstance(track, Mapping):
+                    continue
+                self.history_tracks.append(dict(track))
+                track_id = str(track.get("track_id") or "").strip()
+                if (
+                    track_id
+                    and not track_id.startswith("deezer:")
+                    and track_id not in self.seed_ids
+                    and len(self.seed_ids) < 4
+                ):
+                    self.seed_ids.append(track_id)
+                artist_name = (
+                    _parse_favorite_item(track)["artist"]
+                    or str(track.get("artist") or "").strip()
+                )
+                if artist_name and artist_name.lower() not in known_artist_keys:
+                    known_artist_keys.add(artist_name.lower())
+                    self.ranked_artists.append(artist_name)
+
+    async def add_watch_radio(self) -> list[str]:
+        if not self.seed_ids or _is_shutting_down() or self.remaining() <= 2.0:
+            return []
+        related_browse_ids: list[str] = []
+        sem = asyncio.Semaphore(WAVE_CONCURRENCY_LIMIT)
+
+        async def _run_watch_radio(
+            video_id: str,
+        ) -> tuple[str, list[dict[str, Any]], str | None]:
+            async with sem:
+                remaining = self.remaining()
+                if remaining <= 0 or _is_shutting_down():
+                    return video_id, [], None
+                radio_tracks, rel_id = await asyncio.wait_for(
+                    _run_in_ytmusic_pool(
+                        _fetch_ytmusic_watch_radio_sync, video_id, 20
+                    ),
+                    timeout=min(WAVE_CALL_TIMEOUT_SECONDS, remaining),
+                )
+                return video_id, radio_tracks, rel_id
+
+        radio_results = await asyncio.gather(
+            *(_run_watch_radio(video_id) for video_id in self.seed_ids),
+            return_exceptions=True,
+        )
+        for result in radio_results:
+            if isinstance(result, asyncio.CancelledError):
+                raise result
+            if isinstance(result, tuple):
+                seed_vid, radio_tracks, related_id = result
+                self.add(radio_tracks, f"watch:{seed_vid}", 1.0)
+                if related_id and related_id not in related_browse_ids:
+                    related_browse_ids.append(related_id)
+        return related_browse_ids
+
+    def needs_related(self, sources: list[str]) -> bool:
+        return (
+            self.valid_count() < self.limit
+            and bool(sources)
+            and not _is_shutting_down()
+            and self.remaining() > 2.0
+        )
+
+    async def add_related(self, browse_ids: list[str]) -> None:
+        async def _run_related(
+            browse_id: str,
+        ) -> tuple[str, list[dict[str, Any]], list[str]]:
+            remaining = self.remaining()
+            if remaining <= 0 or _is_shutting_down():
+                return browse_id, [], []
+            tracks, playlist_ids = await asyncio.wait_for(
+                _run_in_ytmusic_pool(_fetch_ytmusic_song_related_sync, browse_id),
+                timeout=min(WAVE_CALL_TIMEOUT_SECONDS, remaining),
+            )
+            return browse_id, tracks, playlist_ids
+
+        related_results = await asyncio.gather(
+            *(_run_related(browse_id) for browse_id in browse_ids[:3]),
+            return_exceptions=True,
+        )
+        related_playlists: list[str] = []
+        for result in related_results:
+            if isinstance(result, asyncio.CancelledError):
+                raise result
+            if isinstance(result, tuple):
+                browse_id, tracks, playlist_ids = result
+                self.add(tracks, f"rel:{browse_id}", 0.85)
+                for pid in playlist_ids:
+                    if pid not in related_playlists:
+                        related_playlists.append(pid)
+        if not self.needs_related(related_playlists):
+            return
+
+        for pid in related_playlists[:2]:
+            remaining = self.remaining()
+            if (
+                self.valid_count() >= self.limit * 2
+                or _is_shutting_down()
+                or remaining <= 2.0
+            ):
+                break
+            try:
+                playlist_tracks = await asyncio.wait_for(
+                    _run_in_ytmusic_pool(
+                        _fetch_ytmusic_playlist_tracks_sync, pid, 25
+                    ),
+                    timeout=min(WAVE_CALL_TIMEOUT_SECONDS, remaining),
+                )
+                self.add(playlist_tracks, f"relpl:{pid}", 0.7)
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                continue
+
+    async def top_up(self) -> None:
+        """Keep provider priority and weighting stable when radio has too few tracks."""
+        remaining = self.remaining()
+        if (
+            self.valid_count() < self.limit * 2
+            and self.ranked_artists
+            and not _is_shutting_down()
+            and remaining > 2.0
+        ):
+            try:
+                deezer_radio = await _fetch_deezer_artist_radio_tracks(
+                    self.ranked_artists,
+                    max(self.limit, 18),
+                    timeout=remaining,
+                )
+                self.add(deezer_radio, "dz:artist_radio", 0.75)
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                logger.debug(
+                    "Deezer artist radio fallback failed", exc_info=True
+                )
+
+        if self.history_tracks and self.valid_count() < self.limit:
+            self.add(self.history_tracks, "history", 0.6)
+
+        remaining = self.remaining()
+        if (
+            self.valid_count() < self.limit
+            and not _is_shutting_down()
+            and remaining > 2.0
+        ):
+            try:
+                trending_tracks = await asyncio.wait_for(
+                    get_trending_tracks(limit=max(self.limit, 25)),
+                    timeout=min(15.0, remaining),
+                )
+                shuffled_trending = list(trending_tracks)
+                random.shuffle(shuffled_trending)
+                self.add(shuffled_trending, "trending", 0.4)
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                logger.debug(
+                    "Trending top-up for personalized wave failed", exc_info=True
+                )
+
+        if (
+            self.valid_count() < self.limit
+            and not _is_shutting_down()
+            and self.remaining() > 2.0
+        ):
+            await self.add_mood_fallbacks()
+
+    async def add_mood_fallbacks(self) -> None:
+        moods = list(_SUPPORTED_WAVE_MOODS)
+        random.shuffle(moods)
+        for mood in moods:
+            remaining = self.remaining()
+            if (
+                self.valid_count() >= self.limit
+                or _is_shutting_down()
+                or remaining <= 2.0
+            ):
+                break
+            try:
+                mood_tracks = await asyncio.wait_for(
+                    get_wave_by_mood(
+                        mood,
+                        limit=min(MAX_SEARCH_RESULTS, self.limit + 8),
+                    ),
+                    timeout=min(15.0, remaining),
+                )
+                self.add(mood_tracks, f"mood:{mood}", 0.3)
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                continue
+
+
+async def get_wave_personalized(
+    favorites: list[dict[str, Any]] | None,
+    limit: int = 15,
+    *,
+    exclude_ids: Iterable[str] | None = None,
+) -> list[dict[str, Any]]:
+    """Collect from several seeds, then balance artists and regions."""
+    if _is_shutting_down():
+        raise AudioServiceError("Сервис аудио завершает работу")
+
+    safe_limit = _result_limit(limit, default=15)
+
+    deadline = time.monotonic() + WAVE_TOTAL_TIMEOUT_SECONDS
+
+    fav_list = [f for f in (favorites or []) if isinstance(f, Mapping)]
+    hints = _extract_taste_hints(fav_list)
+    ranked_artists: list[str] = list(hints["top_artists"])
+    extra_excluded = {
+        str(x).strip() for x in (exclude_ids or ()) if str(x).strip()
+    }
+    wave = _PersonalizedWave(
+        limit=safe_limit,
+        deadline=deadline,
+        excluded_ids=hints["liked_ids"] | extra_excluded,
+        ranked_artists=ranked_artists,
+    )
+
+    if fav_list and not _is_shutting_down() and wave.remaining() > 2.0:
+        await wave.load_favorite_seeds(fav_list)
+        await wave.load_history_seeds(fav_list)
+        browse_ids = await wave.add_watch_radio()
+        if wave.needs_related(browse_ids):
+            await wave.add_related(browse_ids)
+    await wave.top_up()
+
+    # Respect user's RU/INTL script ratio when they have >= 3 favorites, else balanced 52/40
+    total_favs = hints["total_favs"]
+    if total_favs >= 3:
+        ru_frac = hints["region_counts"]["ru"] / float(total_favs)
+        target_ru_ratio = max(0.35, min(0.70, ru_frac))
+        target_intl_ratio = max(0.25, 0.92 - target_ru_ratio)
+    else:
+        target_ru_ratio = 0.52
+        target_intl_ratio = 0.40
+
+    selected = _select_balanced_wave(
+        wave.candidates,
+        safe_limit,
+        vibe="",
+        favorites=fav_list,
+        exclude_ids=extra_excluded,
+        allow_unknown_duration=True,
+        target_ru_ratio=target_ru_ratio,
+        target_intl_ratio=target_intl_ratio,
+    )
+
+    if len(selected) < safe_limit and wave.remaining() <= 0:
         logger.warning(
             "Personalized wave hit total timeout budget: collected %d/%d tracks",
-            len(collector.tracks),
+            len(selected),
             safe_limit,
         )
 
-    tracks = list(collector.tracks)
-    random.shuffle(tracks)
-    return tracks
+    return selected
 
 
 # ---------------------------------------------------------------- stream URL
@@ -5362,6 +6537,7 @@ _YTDLP_FALLBACK_DOWNLOAD_TIMEOUT_SECONDS = 45.0
 _DOWNLOAD_CHUNK_SIZE = 256 * 1024
 _FILE_WRITE_BUFFER_BYTES = 1024 * 1024
 _CDN_RANGE_CHUNK = 512 * 1024
+_CDN_SINGLE_REQUEST_MAX_BYTES = 8 * 1024 * 1024
 _CDN_RANGE_MAX_RETRIES = 3
 
 _audio_cache_meta_lock = threading.Lock()
@@ -5710,7 +6886,6 @@ def _download_via_ytdlp_yt_sync(
             "best[ext=mp4]/best"
         ),
         "outtmpl": part_template,
-        "http_chunk_size": 524288,
         "fragment_retries": 5,
         "max_filesize": _AUDIO_CACHE_MAX_FILE_BYTES,
         "progress_hooks": [_progress_hook],
@@ -5761,6 +6936,92 @@ def _download_via_ytdlp_yt_sync(
                 pass
 
 
+async def _read_deezer_preview(
+    response: httpx.Response, track_id: str, deadline: float
+) -> bytes:
+    response.raise_for_status()
+    buf = bytearray()
+    byte_iter = response.aiter_bytes(_DOWNLOAD_CHUNK_SIZE)
+    while True:
+        if _is_shutting_down():
+            raise AudioServiceError(
+                f"Сервер завершает работу, скачивание {track_id!r} прервано"
+            )
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise AudioServiceError(
+                f"Превышен таймаут preview-скачивания для {track_id!r}"
+            )
+        try:
+            chunk = await asyncio.wait_for(
+                anext(byte_iter),
+                timeout=max(0.1, min(_RANGE_CHUNK_READ_TIMEOUT_SECONDS, remaining)),
+            )
+        except StopAsyncIteration:
+            break
+        except asyncio.TimeoutError as exc:
+            raise AudioServiceError(
+                f"Таймаут preview-скачивания для {track_id!r}"
+            ) from exc
+        if not chunk:
+            continue
+        if len(buf) + len(chunk) > _AUDIO_CACHE_MAX_FILE_BYTES:
+            raise AudioServiceError(
+                f"Аудиофайл {track_id!r} слишком большой для кэша"
+            )
+        buf.extend(chunk)
+    return bytes(buf)
+
+
+async def _download_deezer_preview(
+    track_id: str,
+    preview_url: str,
+    destination: Path,
+    *,
+    protect_path: Callable[[Path], None] | None,
+    timeout: float,
+    deadline: float,
+) -> None:
+    """Save a preview separately so it can never replace a full track."""
+    if protect_path is None:
+        _protect_cache_path(destination)
+    else:
+        protect_path(destination)
+    try:
+        async with _use_http_client() as client:
+            response, _ = await _send_with_safe_redirects(
+                client,
+                preview_url,
+                headers={"User-Agent": BROWSER_USER_AGENT},
+                allow_private_host=False,
+                timeout=min(STREAM_TIMEOUT.read, timeout),
+            )
+            try:
+                content = await _read_deezer_preview(response, track_id, deadline)
+            finally:
+                await response.aclose()
+
+        if not content:
+            raise AudioServiceError(f"Пустой preview-аудиофайл для {track_id!r}")
+        part_path = destination.with_name(
+            f"{destination.name}.{uuid.uuid4().hex[:8]}.preview"
+        )
+        try:
+            await _run_in_io_pool(part_path.write_bytes, content)
+            await _run_in_io_pool(os.replace, part_path, destination)
+        finally:
+            if _is_shutting_down():
+                part_path.unlink(missing_ok=True)
+            else:
+                try:
+                    await _run_in_io_pool(part_path.unlink, missing_ok=True)
+                except RuntimeError:
+                    part_path.unlink(missing_ok=True)
+    finally:
+        if protect_path is None:
+            _unprotect_cache_path(destination)
+
+
 async def _download_via_ytdlp(
     track_id: str,
     destination: Path,
@@ -5770,7 +7031,7 @@ async def _download_via_ytdlp(
     protect_path: Callable[[Path], None] | None = None,
     timeout: float = _YTDLP_FALLBACK_DOWNLOAD_TIMEOUT_SECONDS,
 ) -> tuple[Path, bool]:
-    """Async coordinator for yt-dlp fallback download respecting interactive pool."""
+    """Download via yt-dlp, falling back to a Deezer preview if no video matches."""
     if _is_shutting_down():
         raise AudioServiceError(
             f"Сервер завершает работу, скачивание {track_id!r} прервано"
@@ -5792,91 +7053,19 @@ async def _download_via_ytdlp(
             ) from exc
 
         if not yt_id:
-            if preview:
-                preview_url = _validate_public_http_url(preview)
-                preview_destination = destination.parent / f"preview_{key}.mp3"
-                local_protect = protect_path is None
-                if protect_path is not None:
-                    protect_path(preview_destination)
-                else:
-                    _protect_cache_path(preview_destination)
-                try:
-                    async with _use_http_client() as client:
-                        resp, _ = await _send_with_safe_redirects(
-                            client,
-                            preview_url,
-                            headers={"User-Agent": BROWSER_USER_AGENT},
-                            allow_private_host=False,
-                            timeout=min(STREAM_TIMEOUT.read, effective_timeout),
-                        )
-                        try:
-                            resp.raise_for_status()
-                            buf = bytearray()
-                            byte_iter = resp.aiter_bytes(_DOWNLOAD_CHUNK_SIZE)
-                            while True:
-                                if _is_shutting_down():
-                                    raise AudioServiceError(
-                                        f"Сервер завершает работу, скачивание {track_id!r} прервано"
-                                    )
-                                rem_now = deadline - time.monotonic()
-                                if rem_now <= 0:
-                                    raise AudioServiceError(
-                                        f"Превышен таймаут preview-скачивания для {track_id!r}"
-                                    )
-                                try:
-                                    chunk = await asyncio.wait_for(
-                                        anext(byte_iter),
-                                        timeout=max(0.1, min(_RANGE_CHUNK_READ_TIMEOUT_SECONDS, rem_now)),
-                                    )
-                                except StopAsyncIteration:
-                                    break
-                                except asyncio.TimeoutError as exc:
-                                    raise AudioServiceError(
-                                        f"Таймаут preview-скачивания для {track_id!r}"
-                                    ) from exc
-                                if not chunk:
-                                    continue
-                                if (
-                                    len(buf) + len(chunk)
-                                    > _AUDIO_CACHE_MAX_FILE_BYTES
-                                ):
-                                    raise AudioServiceError(
-                                        f"Аудиофайл {track_id!r} слишком большой для кэша"
-                                    )
-                                buf.extend(chunk)
-                            content = bytes(buf)
-                        finally:
-                            await resp.aclose()
-
-                    if not content:
-                        raise AudioServiceError(
-                            f"Пустой preview-аудиофайл для {track_id!r}"
-                        )
-                    part_path = preview_destination.with_name(
-                        f"{preview_destination.name}.{uuid.uuid4().hex[:8]}.preview"
-                    )
-                    try:
-                        await _run_in_io_pool(part_path.write_bytes, content)
-                        await _run_in_io_pool(
-                            os.replace, part_path, preview_destination
-                        )
-                    finally:
-                        if _is_shutting_down():
-                            part_path.unlink(missing_ok=True)
-                        else:
-                            try:
-                                await _run_in_io_pool(
-                                    part_path.unlink, missing_ok=True
-                                )
-                            except RuntimeError:
-                                part_path.unlink(missing_ok=True)
-                finally:
-                    if local_protect:
-                        _unprotect_cache_path(preview_destination)
-                return preview_destination, True
-            raise AudioServiceError(
-                f"Не удалось скачать трек Deezer {track_id!r}"
+            if not preview:
+                raise AudioServiceError(f"Не удалось скачать трек Deezer {track_id!r}")
+            preview_url = _validate_public_http_url(preview)
+            preview_destination = destination.parent / f"preview_{key}.mp3"
+            await _download_deezer_preview(
+                track_id,
+                preview_url,
+                preview_destination,
+                protect_path=protect_path,
+                timeout=effective_timeout,
+                deadline=deadline,
             )
+            return preview_destination, True
         target_id = yt_id
 
     yt_destination = destination
@@ -5936,6 +7125,294 @@ def _merge_upstream_headers(
     return merged
 
 
+def _first_range_size(url: str) -> int:
+    """Use the CDN length hint to size the request, never to validate the file."""
+    if not _is_googlevideo_host(url):
+        return _CDN_RANGE_CHUNK
+    hint = parse_qs(urlsplit(url).query).get("clen", [""])[0]
+    if re.fullmatch(r"[0-9]{1,9}", hint):
+        size = int(hint)
+        if 0 < size <= _CDN_SINGLE_REQUEST_MAX_BYTES:
+            return size
+    return _CDN_RANGE_CHUNK
+
+
+def _validate_range_end(
+    track_id: str, content_range: str, written: int, total_size: int | None
+) -> None:
+    """A 416 is valid EOF only after receiving the entire nonempty file."""
+    reported_size = None
+    if "/" in content_range:
+        size = content_range.rsplit("/", 1)[-1].strip()
+        if size.isdigit():
+            reported_size = int(size)
+    expected = total_size if total_size is not None else reported_size
+    if written == 0 or expected is None or written < expected:
+        raise AudioServiceError(
+            f"CDN вернул HTTP 416 при неполном файле "
+            f"({written}/{expected}) для {track_id!r}"
+        )
+
+
+def _parse_content_range(
+    track_id: str, content_range: str, written: int, total_size: int | None
+) -> tuple[int, int | None]:
+    """Validate a 206 response and return the chunk length and known file size."""
+    match = re.fullmatch(r"bytes (\d+)-(\d+)/(\d+|\*)", content_range.strip(), re.I)
+    if not match or int(match[1]) != written or int(match[2]) < written:
+        raise AudioServiceError(f"Некорректный диапазон CDN для {track_id!r}")
+
+    end = int(match[2])
+    if match[3] != "*":
+        reported_size = int(match[3])
+        if total_size is not None and total_size != reported_size:
+            raise AudioServiceError(f"Размер трека {track_id!r} изменился при загрузке")
+        total_size = reported_size
+    if total_size is not None and end >= total_size:
+        raise AudioServiceError(f"Диапазон CDN выходит за размер трека {track_id!r}")
+    return end - written + 1, total_size
+
+
+@dataclass(slots=True)
+class _RangeDownload:
+    """One CDN transfer. Retries resume at the last byte committed to disk."""
+
+    track_id: str
+    current_url: str
+    base_headers: dict[str, str]
+    first_request_size: int
+    timeout: float
+    deadline: float
+    written: int = 0
+    total_size: int | None = None
+
+    def _check_shutdown(self) -> None:
+        if _is_shutting_down():
+            raise AudioServiceError(
+                f"Сервер завершает работу, скачивание {self.track_id!r} прервано"
+            )
+
+    def _timeout_error(self) -> AudioServiceError:
+        return AudioServiceError(
+            f"Превышен общий таймаут скачивания ({self.timeout:.0f}с) для {self.track_id!r}"
+        )
+
+    def _remaining(self) -> float:
+        remaining = self.deadline - time.monotonic()
+        if remaining <= 0:
+            raise self._timeout_error()
+        return remaining
+
+    def _headers(self, attempt: int) -> dict[str, str]:
+        headers = dict(self.base_headers)
+        if attempt:
+            # Drop potentially stalled keep-alive sockets on retry.
+            headers["Connection"] = "close"
+        if _is_googlevideo_host(self.current_url):
+            size = _CDN_RANGE_CHUNK if self.written or attempt else self.first_request_size
+            end = self.written + size - 1
+            if self.total_size is not None:
+                end = min(end, self.total_size - 1)
+            headers["Range"] = f"bytes={self.written}-{end}"
+        elif self.written:
+            headers["Range"] = f"bytes={self.written}-"
+        return headers
+
+    async def _send(
+        self, client: httpx.AsyncClient, headers: dict[str, str]
+    ) -> tuple[httpx.Response, str]:
+        remaining = self._remaining()
+        read_timeout = max(0.5, min(_RANGE_CHUNK_READ_TIMEOUT_SECONDS, remaining))
+        transport_budget = max(1.0, remaining)
+        req_timeout = httpx.Timeout(
+            connect=min(STREAM_TIMEOUT.connect, transport_budget),
+            read=read_timeout,
+            write=min(STREAM_TIMEOUT.write, transport_budget),
+            pool=min(STREAM_TIMEOUT.pool, transport_budget),
+        )
+        send_budget = max(0.5, min(STREAM_TIMEOUT.connect + read_timeout, remaining))
+        try:
+            return await asyncio.wait_for(
+                _send_with_safe_redirects(
+                    client,
+                    self.current_url,
+                    headers=headers,
+                    allow_private_host=False,
+                    timeout=req_timeout,
+                ),
+                timeout=send_budget,
+            )
+        except asyncio.TimeoutError as exc:
+            if time.monotonic() >= self.deadline:
+                raise self._timeout_error() from exc
+            raise httpx.ReadTimeout(
+                f"Таймаут ответа Range-чанка для {self.track_id!r}"
+            ) from exc
+
+    async def _flush(self, fh: _SyncedFileHandle, buffer: bytearray) -> None:
+        if self.written + len(buffer) > _AUDIO_CACHE_MAX_FILE_BYTES:
+            raise AudioServiceError(
+                f"Аудиофайл {self.track_id!r} слишком большой для кэша"
+            )
+        payload = bytes(buffer)
+        buffer.clear()
+        await _run_in_io_pool(fh.write, payload)
+        self.written += len(payload)
+
+    async def _write_body(self, response: httpx.Response, fh: _SyncedFileHandle) -> int:
+        start = self.written
+        buffer = bytearray()
+        byte_iter = response.aiter_bytes(_DOWNLOAD_CHUNK_SIZE)
+        while True:
+            self._check_shutdown()
+            step_timeout = max(
+                0.1, min(_RANGE_CHUNK_READ_TIMEOUT_SECONDS, self._remaining())
+            )
+            try:
+                data = await asyncio.wait_for(
+                    anext(byte_iter), timeout=step_timeout
+                )
+            except StopAsyncIteration:
+                break
+            except asyncio.TimeoutError as exc:
+                if time.monotonic() >= self.deadline:
+                    raise self._timeout_error() from exc
+                raise httpx.ReadTimeout(
+                    f"Таймаут чтения Range-чанка ({step_timeout:.1f}с) "
+                    f"для {self.track_id!r}"
+                ) from exc
+
+            if not data:
+                continue
+            buffer.extend(data)
+            if len(buffer) >= _FILE_WRITE_BUFFER_BYTES:
+                await self._flush(fh, buffer)
+
+        if buffer:
+            await self._flush(fh, buffer)
+        return self.written - start
+
+    async def _receive(
+        self, response: httpx.Response, resolved_url: str, fh: _SyncedFileHandle
+    ) -> bool:
+        """Write one response and report whether it signals end of file."""
+        if response.status_code == 416:
+            _validate_range_end(
+                self.track_id,
+                response.headers.get("content-range", ""),
+                self.written,
+                self.total_size,
+            )
+            return True
+
+        if response.status_code in (403, 410):
+            _invalidate_stream_info(self.track_id)
+            raise _StreamExpiredError(
+                f"CDN вернул HTTP {response.status_code} для {self.track_id!r}"
+            )
+
+        response.raise_for_status()
+        self.current_url = resolved_url
+
+        # A server ignoring Range sends the entire file. Replace the partial data.
+        if self.written > 0 and response.status_code == 200:
+            await _run_in_io_pool(fh.reset)
+            self.written = 0
+
+        expected_bytes = None
+        if response.status_code == 206:
+            expected_bytes, self.total_size = _parse_content_range(
+                self.track_id,
+                response.headers.get("content-range", ""),
+                self.written,
+                self.total_size,
+            )
+        elif response.status_code == 200:
+            length = response.headers.get("content-length", "")
+            self.total_size = int(length) if length.isdigit() else None
+
+        if self.total_size is not None and self.total_size > _AUDIO_CACHE_MAX_FILE_BYTES:
+            raise AudioServiceError(
+                f"Аудиофайл {self.track_id!r} слишком большой для кэша "
+                f"({self.total_size} байт)"
+            )
+
+        chunk_bytes = await self._write_body(response, fh)
+        if expected_bytes is not None and chunk_bytes != expected_bytes:
+            raise AudioServiceError(
+                f"Размер части трека {self.track_id!r} не совпадает с Content-Range"
+            )
+        if chunk_bytes == 0:
+            if self.total_size is not None and self.written < self.total_size:
+                raise httpx.ReadError(
+                    f"Преждевременный EOF Range-чанка ({self.written}/{self.total_size})"
+                )
+            return True
+        return self.total_size is None and response.status_code == 200
+
+    async def _download_chunk(self, fh: _SyncedFileHandle) -> bool:
+        last_exc: Exception | None = None
+        for attempt in range(_CDN_RANGE_MAX_RETRIES + 1):
+            self._check_shutdown()
+            remaining = self._remaining()
+            if attempt:
+                await asyncio.sleep(min(0.35 * attempt, remaining))
+                self._check_shutdown()
+
+            headers = self._headers(attempt)
+            response: httpx.Response | None = None
+            try:
+                async with _use_http_client() as client:
+                    response, resolved_url = await self._send(client, headers)
+                    return await self._receive(response, resolved_url, fh)
+            except (asyncio.CancelledError, AudioServiceError):
+                raise
+            except Exception as exc:
+                last_exc = exc
+                if isinstance(
+                    exc,
+                    (
+                        httpx.ConnectError,
+                        httpx.ConnectTimeout,
+                        httpx.ProxyError,
+                    ),
+                ):
+                    _invalidate_proxy_cache()
+                if attempt < _CDN_RANGE_MAX_RETRIES:
+                    logger.debug(
+                        "Сбой Range-чанка для %r (попытка %d/%d): %s",
+                        self.track_id,
+                        attempt + 1,
+                        _CDN_RANGE_MAX_RETRIES + 1,
+                        exc,
+                    )
+            finally:
+                if response is not None:
+                    await response.aclose()
+
+        raise last_exc or AudioServiceError(
+            f"Не удалось скачать Range-чанк для {self.track_id!r}"
+        )
+
+    async def write_to(self, fh: _SyncedFileHandle) -> None:
+        while True:
+            self._check_shutdown()
+            if self.total_size is not None and self.written >= self.total_size:
+                break
+            if time.monotonic() >= self.deadline:
+                raise self._timeout_error()
+            if await self._download_chunk(fh):
+                break
+
+        if self.written == 0:
+            raise AudioServiceError(f"Пустой аудиофайл для {self.track_id!r}")
+        if self.total_size is not None and self.written < self.total_size:
+            raise AudioServiceError(
+                f"Неполный аудиофайл для {self.track_id!r} "
+                f"({self.written}/{self.total_size} байт)"
+            )
+
+
 async def _download_range_stream_once(
     track_id: str,
     stream_info: ResolvedStreamInfo,
@@ -5965,285 +7442,17 @@ async def _download_range_stream_once(
         stream_info.headers,
         skip_lower=frozenset({"accept-encoding", "range"}),
     )
-
-    written = 0
-    total_size: int | None = None
-    deadline = time.monotonic() + timeout
-
+    download = _RangeDownload(
+        track_id=track_id,
+        current_url=current_url,
+        base_headers=base_headers,
+        first_request_size=_first_range_size(current_url),
+        timeout=timeout,
+        deadline=time.monotonic() + timeout,
+    )
     fh = await _run_in_io_pool(_SyncedFileHandle, part_path)
     try:
-        while True:
-            if _is_shutting_down():
-                raise AudioServiceError(
-                    f"Сервер завершает работу, скачивание {track_id!r} прервано"
-                )
-            if total_size is not None and written >= total_size:
-                break
-            if time.monotonic() >= deadline:
-                raise AudioServiceError(
-                    f"Превышен общий таймаут скачивания ({timeout:.0f}с) для {track_id!r}"
-                )
-
-            chunk_done = False
-            finished_eof = False
-            last_exc: Exception | None = None
-
-            for attempt in range(_CDN_RANGE_MAX_RETRIES + 1):
-                if _is_shutting_down():
-                    raise AudioServiceError(
-                        f"Сервер завершает работу, скачивание {track_id!r} прервано"
-                    )
-                remaining_total = deadline - time.monotonic()
-                if remaining_total <= 0:
-                    raise AudioServiceError(
-                        f"Превышен общий таймаут скачивания ({timeout:.0f}с) для {track_id!r}"
-                    )
-
-                if attempt > 0:
-                    await asyncio.sleep(min(0.35 * attempt, remaining_total))
-                    if _is_shutting_down():
-                        raise AudioServiceError(
-                            f"Сервер завершает работу, скачивание {track_id!r} прервано"
-                        )
-
-                req_end = written + _CDN_RANGE_CHUNK - 1
-                if total_size is not None:
-                    req_end = min(req_end, total_size - 1)
-
-                headers = dict(base_headers)
-                if attempt > 0:
-                    # Drop potentially stalled or throttled keep-alive sockets on retry.
-                    headers["Connection"] = "close"
-                if _is_googlevideo_host(current_url):
-                    headers["Range"] = f"bytes={written}-{req_end}"
-                elif written > 0:
-                    headers["Range"] = f"bytes={written}-"
-
-                response: httpx.Response | None = None
-                try:
-                    async with _use_http_client() as client:
-                        remaining_total = deadline - time.monotonic()
-                        if remaining_total <= 0:
-                            raise AudioServiceError(
-                                f"Превышен общий таймаут скачивания ({timeout:.0f}с) "
-                                f"для {track_id!r}"
-                            )
-                        chunk_read_timeout = max(
-                            0.5,
-                            min(
-                                _RANGE_CHUNK_READ_TIMEOUT_SECONDS,
-                                remaining_total,
-                            ),
-                        )
-                        req_timeout = httpx.Timeout(
-                            connect=min(
-                                STREAM_TIMEOUT.connect, max(1.0, remaining_total)
-                            ),
-                            read=chunk_read_timeout,
-                            write=min(
-                                STREAM_TIMEOUT.write, max(1.0, remaining_total)
-                            ),
-                            pool=min(
-                                STREAM_TIMEOUT.pool, max(1.0, remaining_total)
-                            ),
-                        )
-                        send_budget = max(
-                            0.5,
-                            min(
-                                STREAM_TIMEOUT.connect + chunk_read_timeout,
-                                remaining_total,
-                            ),
-                        )
-                        try:
-                            response, resolved_url = await asyncio.wait_for(
-                                _send_with_safe_redirects(
-                                    client,
-                                    current_url,
-                                    headers=headers,
-                                    allow_private_host=False,
-                                    timeout=req_timeout,
-                                ),
-                                timeout=send_budget,
-                            )
-                        except asyncio.TimeoutError as exc:
-                            if time.monotonic() >= deadline:
-                                raise AudioServiceError(
-                                    f"Превышен общий таймаут скачивания ({timeout:.0f}с) "
-                                    f"для {track_id!r}"
-                                ) from exc
-                            raise httpx.ReadTimeout(
-                                f"Таймаут ответа Range-чанка для {track_id!r}"
-                            ) from exc
-
-                        if response.status_code == 416:
-                            reported_total: int | None = None
-                            cr_416 = response.headers.get("content-range", "")
-                            if "/" in cr_416:
-                                part_total = cr_416.rsplit("/", 1)[-1].strip()
-                                if part_total.isdigit():
-                                    reported_total = int(part_total)
-                            effective_total = (
-                                total_size
-                                if total_size is not None
-                                else reported_total
-                            )
-                            if (
-                                written == 0
-                                or effective_total is None
-                                or written < effective_total
-                            ):
-                                raise AudioServiceError(
-                                    f"CDN вернул HTTP 416 при неполном файле "
-                                    f"({written}/{effective_total}) для {track_id!r}"
-                                )
-                            finished_eof = True
-                            chunk_done = True
-                            break
-
-                        if response.status_code in (403, 410):
-                            _invalidate_stream_info(track_id)
-                            raise _StreamExpiredError(
-                                f"CDN вернул HTTP {response.status_code} для {track_id!r}"
-                            )
-
-                        response.raise_for_status()
-                        current_url = resolved_url
-
-                        if written > 0 and response.status_code == 200:
-                            await _run_in_io_pool(fh.reset)
-                            written = 0
-
-                        content_range = response.headers.get("content-range", "")
-                        if "/" in content_range:
-                            total_part = content_range.rsplit("/", 1)[-1].strip()
-                            if total_part.isdigit():
-                                total_size = int(total_part)
-                        elif total_size is None:
-                            cl = response.headers.get("content-length", "")
-                            if cl.isdigit() and response.status_code == 200:
-                                total_size = int(cl)
-
-                        if (
-                            total_size is not None
-                            and total_size > _AUDIO_CACHE_MAX_FILE_BYTES
-                        ):
-                            raise AudioServiceError(
-                                f"Аудиофайл {track_id!r} слишком большой для кэша "
-                                f"({total_size} байт)"
-                            )
-
-                        chunk_bytes = 0
-                        buf = bytearray()
-                        byte_iter = response.aiter_bytes(_DOWNLOAD_CHUNK_SIZE)
-                        while True:
-                            if _is_shutting_down():
-                                raise AudioServiceError(
-                                    f"Сервер завершает работу, скачивание {track_id!r} прервано"
-                                )
-                            rem_now = deadline - time.monotonic()
-                            if rem_now <= 0:
-                                raise AudioServiceError(
-                                    f"Превышен общий таймаут скачивания ({timeout:.0f}с) "
-                                    f"для {track_id!r}"
-                                )
-                            step_timeout = max(
-                                0.1,
-                                min(_RANGE_CHUNK_READ_TIMEOUT_SECONDS, rem_now),
-                            )
-                            try:
-                                data = await asyncio.wait_for(
-                                    anext(byte_iter), timeout=step_timeout
-                                )
-                            except StopAsyncIteration:
-                                break
-                            except asyncio.TimeoutError as exc:
-                                if time.monotonic() >= deadline:
-                                    raise AudioServiceError(
-                                        f"Превышен общий таймаут скачивания ({timeout:.0f}с) "
-                                        f"для {track_id!r}"
-                                    ) from exc
-                                raise httpx.ReadTimeout(
-                                    f"Таймаут чтения Range-чанка ({step_timeout:.1f}с) "
-                                    f"для {track_id!r}"
-                                ) from exc
-
-                            if not data:
-                                continue
-                            buf.extend(data)
-                            if len(buf) >= _FILE_WRITE_BUFFER_BYTES:
-                                if (
-                                    written + len(buf)
-                                    > _AUDIO_CACHE_MAX_FILE_BYTES
-                                ):
-                                    raise AudioServiceError(
-                                        f"Аудиофайл {track_id!r} слишком большой для кэша"
-                                    )
-                                payload = bytes(buf)
-                                buf.clear()
-                                await _run_in_io_pool(fh.write, payload)
-                                written += len(payload)
-                                chunk_bytes += len(payload)
-
-                        if buf:
-                            if written + len(buf) > _AUDIO_CACHE_MAX_FILE_BYTES:
-                                raise AudioServiceError(
-                                    f"Аудиофайл {track_id!r} слишком большой для кэша"
-                                )
-                            payload = bytes(buf)
-                            buf.clear()
-                            await _run_in_io_pool(fh.write, payload)
-                            written += len(payload)
-                            chunk_bytes += len(payload)
-
-                        if chunk_bytes == 0:
-                            if total_size is not None and written < total_size:
-                                raise httpx.ReadError(
-                                    f"Преждевременный EOF Range-чанка ({written}/{total_size})"
-                                )
-                            finished_eof = True
-                        elif total_size is None and response.status_code == 200:
-                            finished_eof = True
-                        chunk_done = True
-                        break
-                except (asyncio.CancelledError, AudioServiceError):
-                    raise
-                except Exception as exc:
-                    last_exc = exc
-                    if isinstance(
-                        exc,
-                        (
-                            httpx.ConnectError,
-                            httpx.ConnectTimeout,
-                            httpx.ProxyError,
-                        ),
-                    ):
-                        _invalidate_proxy_cache()
-                    if attempt < _CDN_RANGE_MAX_RETRIES:
-                        logger.debug(
-                            "Сбой Range-чанка для %r (попытка %d/%d): %s",
-                            track_id,
-                            attempt + 1,
-                            _CDN_RANGE_MAX_RETRIES + 1,
-                            exc,
-                        )
-                finally:
-                    if response is not None:
-                        await response.aclose()
-
-            if not chunk_done:
-                raise last_exc or AudioServiceError(
-                    f"Не удалось скачать Range-чанк для {track_id!r}"
-                )
-            if finished_eof:
-                break
-
-        if written == 0:
-            raise AudioServiceError(f"Пустой аудиофайл для {track_id!r}")
-        if total_size is not None and written < total_size:
-            raise AudioServiceError(
-                f"Неполный аудиофайл для {track_id!r} ({written}/{total_size} байт)"
-            )
-
+        await download.write_to(fh)
         await _run_in_io_pool(fh.close)
         actual_ext = await _run_in_io_pool(
             _ext_for_downloaded_file_sync, part_path
@@ -6264,6 +7473,12 @@ async def _download_range_stream_once(
         raise
 
 
+def _stream_cache_path(directory: Path, key: str, info: ResolvedStreamInfo) -> Path:
+    ext = _audio_ext_for_url(info.url)
+    prefix = "preview_" if info.is_preview else ""
+    return directory / f"{prefix}{key}{ext}"
+
+
 async def _download_audio_to_cache(
     track_id: str,
     stream_info: ResolvedStreamInfo,
@@ -6274,7 +7489,7 @@ async def _download_audio_to_cache(
     protect_path: Callable[[Path], None] | None = None,
     total_timeout: float = _AUDIO_DOWNLOAD_TIMEOUT_SECONDS,
 ) -> tuple[Path, bool]:
-    """Download track via Range requests with retries, optional URL refresh, and yt-dlp fallback."""
+    """Try the CDN, refresh its URL at most once, then fall back to yt-dlp."""
     active_info = stream_info
     active_destination = destination
     key = cache_key or _audio_cache_key(track_id)
@@ -6291,67 +7506,51 @@ async def _download_audio_to_cache(
             _protect_cache_path(path)
             local_protected.append(path)
 
+    async def _download_current() -> tuple[Path, bool]:
+        budget = min(_RANGE_DOWNLOAD_TIMEOUT_SECONDS, max(1.0, _remaining()))
+        saved_path = await _download_range_stream_once(
+            track_id,
+            active_info,
+            active_destination,
+            protect_path=_ensure_protected,
+            timeout=budget,
+        )
+        return saved_path, active_info.is_preview
+
+    async def _download_with_refresh() -> tuple[Path, bool]:
+        # yt-dlp must see the latest resolved video ID and file extension.
+        nonlocal active_info, active_destination
+        try:
+            return await _download_current()
+        except _StreamExpiredError:
+            # A freshly resolved YouTube URL can expire during the first download.
+            if not allow_url_refresh and not _is_googlevideo_host(active_info.url):
+                raise
+            remaining = _remaining()
+            if remaining <= 5.0:
+                raise
+            logger.info(
+                "CDN отклонил ссылку для %r, обновляю и повторяю скачивание",
+                track_id,
+            )
+            active_info, _ = await asyncio.wait_for(
+                _resolve_stream_info(track_id, force_refresh=True),
+                timeout=min(STREAM_RESOLVE_TIMEOUT_SECONDS, remaining),
+            )
+            active_destination = _stream_cache_path(destination.parent, key, active_info)
+            _ensure_protected(active_destination)
+            return await _download_current()
+
     try:
         try:
-            try:
-                range_budget = min(
-                    _RANGE_DOWNLOAD_TIMEOUT_SECONDS, max(1.0, _remaining())
-                )
-                saved_path = await _download_range_stream_once(
-                    track_id,
-                    active_info,
-                    active_destination,
-                    protect_path=_ensure_protected,
-                    timeout=range_budget,
-                )
-                return saved_path, active_info.is_preview
-            except _StreamExpiredError:
-                if not allow_url_refresh:
-                    raise
-                rem = _remaining()
-                if rem <= 5.0:
-                    raise
-                logger.info(
-                    "Кэшированная ссылка CDN истекла для %r, обновляю и повторяю скачивание",
-                    track_id,
-                )
-                active_info, _ = await asyncio.wait_for(
-                    _resolve_stream_info(track_id, force_refresh=True),
-                    timeout=min(STREAM_RESOLVE_TIMEOUT_SECONDS, rem),
-                )
-                refreshed_ext = _audio_ext_for_url(active_info.url)
-                active_destination = (
-                    destination.parent / f"preview_{key}{refreshed_ext}"
-                    if active_info.is_preview
-                    else destination.parent / f"{key}{refreshed_ext}"
-                )
-                _ensure_protected(active_destination)
-
-                retry_budget = min(
-                    _RANGE_DOWNLOAD_TIMEOUT_SECONDS, max(1.0, _remaining())
-                )
-                saved_path = await _download_range_stream_once(
-                    track_id,
-                    active_info,
-                    active_destination,
-                    protect_path=_ensure_protected,
-                    timeout=retry_budget,
-                )
-                return saved_path, active_info.is_preview
+            return await _download_with_refresh()
         except asyncio.CancelledError:
             raise
-        except AudioServiceError as exc:
-            if _is_shutting_down() or "слишком большой для кэша" in str(exc):
-                raise
-            logger.warning(
-                "Range-скачивание для %r не удалось (%s: %s), пробуем через yt-dlp",
-                track_id,
-                type(exc).__name__,
-                exc,
-            )
-            primary_exc: Exception = exc
         except Exception as exc:
-            if _is_shutting_down():
+            if isinstance(exc, AudioServiceError):
+                if _is_shutting_down() or "слишком большой для кэша" in str(exc):
+                    raise
+            elif _is_shutting_down():
                 raise AudioServiceError(
                     f"Сервер завершает работу, скачивание {track_id!r} прервано"
                 ) from exc
@@ -6427,12 +7626,7 @@ async def _download_and_cache_audio_flight(
             f"Превышено время ожидания ссылки для {cleaned_track_id!r}"
         ) from exc
 
-    ext = _audio_ext_for_url(stream_info.url)
-    destination = (
-        cache_dir / f"preview_{key}{ext}"
-        if stream_info.is_preview
-        else cache_dir / f"{key}{ext}"
-    )
+    destination = _stream_cache_path(cache_dir, key, stream_info)
 
     protected_paths: set[Path] = set()
 
@@ -6555,3 +7749,217 @@ async def get_cached_audio_file(track_id: str) -> Path:
                 task_to_cancel = flight.task
         if task_to_cancel is not None:
             task_to_cancel.cancel()
+
+
+# ---------------------------------------------------------------- audio export
+
+
+@dataclass(frozen=True, slots=True)
+class PreparedAudio:
+    """Descriptor for an audio file ready to be exported/downloaded by a user."""
+
+    path: Path
+    media_type: str
+    ext: str
+    cleanup_path: Path | None = None
+
+
+def _sanitize_ffmpeg_metadata(value: str) -> str:
+    cleaned = re.sub(r"[\x00-\x1f\x7f]+", " ", str(value or ""))
+    return " ".join(cleaned.split()).strip()[:180]
+
+
+def _probe_audio_export_format_sync(path: Path) -> tuple[bool, str, str]:
+    """Return ``(needs_transcode, media_type, ext)`` for an export candidate.
+
+    MP3 and M4A containers are passed through directly without re-encoding;
+    WebM/Opus/Ogg/MKV and unknown formats are converted to universally playable MP3.
+    """
+    if path.is_file():
+        try:
+            with path.open("rb") as fh:
+                head = fh.read(16)
+            if len(head) >= 8 and head[4:8] == b"ftyp":
+                return False, "audio/mp4", ".m4a"
+            if head.startswith(b"ID3") or (
+                len(head) >= 2 and head[0] == 0xFF and (head[1] & 0xE0) == 0xE0
+            ):
+                return False, "audio/mpeg", ".mp3"
+            if head.startswith(b"OggS") or head.startswith(b"\x1a\x45\xdf\xa3"):
+                return True, "audio/mpeg", ".mp3"
+        except OSError:
+            pass
+
+    suffix = path.suffix.lower()
+    if suffix == ".mp3":
+        return False, "audio/mpeg", ".mp3"
+    if suffix == ".m4a":
+        return False, "audio/mp4", ".m4a"
+    return True, "audio/mpeg", ".mp3"
+
+
+def _unlink_export_file_quietly(path: Path | None) -> None:
+    if path is None:
+        return
+    with contextlib.suppress(OSError):
+        path.unlink(missing_ok=True)
+
+
+def _mp3_export_command(
+    ffmpeg_bin: str, source_path: Path, output_path: Path, title: str, artist: str
+) -> list[str]:
+    cmd = [
+        ffmpeg_bin, "-y", "-hide_banner", "-loglevel", "error",
+        "-i", str(source_path), "-vn",
+        "-codec:a", "libmp3lame", "-b:a", "192k", "-id3v2_version", "3",
+    ]
+    if title:
+        cmd.extend(["-metadata", f"title={title}"])
+    if artist:
+        cmd.extend(["-metadata", f"artist={artist}"])
+    cmd.append(str(output_path))
+    return cmd
+
+
+async def _run_mp3_export(cmd: list[str], source_path: Path, track_id: str) -> None:
+    """Bound concurrent exports and reap ffmpeg before the caller removes its output."""
+    sem = _get_loop_semaphore(
+        _ffmpeg_export_semaphores, FFMPEG_EXPORT_CONCURRENCY_LIMIT
+    )
+    async with sem:
+        if _is_shutting_down():
+            raise AudioServiceError("Сервис аудио завершает работу")
+
+        try:
+            proc = await asyncio.create_subprocess_exec(
+                *cmd,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+            )
+        except FileNotFoundError as exc:
+            logger.warning(
+                "ffmpeg executable %r failed to start: %s", cmd[0], exc
+            )
+            raise AudioServiceError(
+                "Конвертация аудио в MP3 недоступна: ffmpeg не найден"
+            ) from exc
+
+        try:
+            _, stderr_bytes = await asyncio.wait_for(
+                proc.communicate(),
+                timeout=FFMPEG_EXPORT_TIMEOUT_SECONDS,
+            )
+        except (asyncio.TimeoutError, asyncio.CancelledError) as exc:
+            with contextlib.suppress(ProcessLookupError, OSError):
+                proc.kill()
+            with contextlib.suppress(BaseException):
+                await proc.communicate()
+            if isinstance(exc, asyncio.CancelledError):
+                raise
+            logger.warning(
+                "ffmpeg timed out after %.0fs while converting %s",
+                FFMPEG_EXPORT_TIMEOUT_SECONDS,
+                source_path.name,
+            )
+            raise AudioServiceError(
+                "Превышено время ожидания конвертации трека в MP3"
+            ) from exc
+
+        if proc.returncode != 0:
+            err_text = (
+                stderr_bytes.decode("utf-8", errors="ignore").strip()[:400]
+                if stderr_bytes
+                else f"exit code {proc.returncode}"
+            )
+            logger.warning(
+                "ffmpeg conversion failed for %s (%s): %s",
+                source_path.name,
+                track_id or "unknown",
+                err_text,
+            )
+            raise AudioServiceError("Не удалось конвертировать трек в MP3")
+
+
+async def prepare_downloadable_audio(
+    source_path: Path,
+    *,
+    title: str = "",
+    artist: str = "",
+    track_id: str = "",
+    force_mp3: bool = False,
+) -> PreparedAudio:
+    """Ensure downloaded audio is in universal ``.mp3`` or ``.m4a`` format.
+
+    Return cached MP3 or M4A directly, unless MP3 is required for playback.
+    Convert other formats to a temporary 192 kbps MP3 and pass its cleanup
+    path to the caller.
+    """
+    if _is_shutting_down():
+        raise AudioServiceError("Сервис аудио завершает работу")
+
+    if not source_path.is_file():
+        raise AudioServiceError("Аудиофайл не найден на сервере")
+    try:
+        if source_path.stat().st_size <= 0:
+            raise AudioServiceError("Аудиофайл пуст")
+    except OSError as exc:
+        raise AudioServiceError("Не удалось прочитать аудиофайл") from exc
+
+    needs_transcode, direct_media_type, direct_ext = await _run_in_io_pool(
+        _probe_audio_export_format_sync, source_path
+    )
+    # Browser fallback also covers systems without an AAC decoder.
+    if not needs_transcode and (not force_mp3 or direct_ext == ".mp3"):
+        return PreparedAudio(
+            path=source_path,
+            media_type=direct_media_type,
+            ext=direct_ext,
+            cleanup_path=None,
+        )
+
+    ffmpeg_bin = shutil.which("ffmpeg")
+    if not ffmpeg_bin:
+        logger.warning(
+            "ffmpeg binary was not found in PATH; cannot convert %s (%s) to .mp3",
+            source_path.name,
+            track_id or "unknown",
+        )
+        raise AudioServiceError(
+            "Конвертация аудио в MP3 недоступна: ffmpeg не установлен на сервере"
+        )
+
+    clean_title = _sanitize_ffmpeg_metadata(title)
+    clean_artist = _sanitize_ffmpeg_metadata(artist)
+
+    output_path: Path | None = None
+    protected = False
+    try:
+        _protect_cache_path(source_path)
+        protected = True
+
+        fd, raw_tmp_path = tempfile.mkstemp(
+            prefix="tg-music-export-", suffix=".mp3"
+        )
+        os.close(fd)
+        output_path = Path(raw_tmp_path)
+
+        cmd = _mp3_export_command(
+            ffmpeg_bin, source_path, output_path, clean_title, clean_artist
+        )
+        await _run_mp3_export(cmd, source_path, track_id)
+
+        if not output_path.is_file() or output_path.stat().st_size <= 0:
+            raise AudioServiceError("Сконвертированный MP3-файл оказался пустым")
+
+        return PreparedAudio(
+            path=output_path,
+            media_type="audio/mpeg",
+            ext=".mp3",
+            cleanup_path=output_path,
+        )
+    except BaseException:
+        _unlink_export_file_quietly(output_path)
+        raise
+    finally:
+        if protected:
+            _unprotect_cache_path(source_path)

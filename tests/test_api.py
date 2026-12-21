@@ -1,13 +1,18 @@
 import asyncio
 import hashlib
 import hmac
+import io
 import itertools
 import json
+import re
+import threading
 import time
+import zipfile
 from urllib.parse import quote
 
 import httpx
 import pytest
+from aiogram.exceptions import TelegramRetryAfter
 from fastapi.testclient import TestClient
 
 import backend.api as api_module
@@ -15,6 +20,15 @@ from backend.api import create_app
 from backend.audio_service import AudioServiceError
 
 AUTH_BOT_TOKEN = "7000000000:AAExampleTokenForTests"
+
+
+@pytest.fixture(autouse=True)
+def isolate_chart_warmup(monkeypatch):
+    """Keep startup chart workers out of other tests' mocked YT Music calls."""
+    async def empty_chart(limit: int):
+        return []
+
+    monkeypatch.setattr(api_module, "get_trending_tracks", empty_chart)
 
 
 def _signed_init_data(user_id: int, bot_token: str = AUTH_BOT_TOKEN) -> str:
@@ -57,7 +71,7 @@ def test_health_frontend_cors_and_root_redirect(tmp_path):
         index = client.get("/app/")
         assert index.status_code == 200
         assert "<title>Музыка</title>" in index.text
-        assert "./app.js" in index.text
+        assert re.search(r'\./assets/[0-9a-f]{16}/app\.js"', index.text)
         assert 'id="library-list"' in index.text
         assert 'id="player-bar" hidden' in index.text
         assert "Neon Skyline" not in index.text
@@ -151,6 +165,35 @@ def test_trending_endpoint_propagates_service_results(tmp_path, monkeypatch):
         response = client.get("/api/trending")
         assert response.status_code == 200
         assert response.json() == []
+
+
+def test_frontend_revisions_follow_live_edits(tmp_path):
+    index = tmp_path / "index.html"
+    index.write_text(
+        '<link href="./style.css"><script src="./app.js"></script>', encoding="utf-8"
+    )
+    (tmp_path / "style.css").write_text("body {}", encoding="utf-8")
+    (tmp_path / "app.js").write_text("start()", encoding="utf-8")
+    app = create_app(db_path=tmp_path / "api.db", frontend_dir=tmp_path)
+    with TestClient(app) as client:
+        previous = None
+        for edit in (None, "style.css", "app.js", "index.html"):
+            if edit:
+                with (tmp_path / edit).open("a", encoding="utf-8") as file:
+                    file.write(" ")
+            page = client.get("/app/?v=old")
+            assert page.headers["cache-control"] == "no-store"
+            assert page.text == client.get("/app/index.html").text
+            paths = re.findall(r'\./assets/([0-9a-f]{16})/(style\.css|app\.js)', page.text)
+            assert [name for _, name in paths] == ["style.css", "app.js"]
+            revision = paths[0][0]
+            assert revision == paths[1][0] and revision != previous
+            previous = revision
+            for _, name in paths:
+                asset = client.get(f"/app/assets/{revision}/{name}")
+                assert asset.content == (tmp_path / name).read_bytes()
+                assert asset.headers["cache-control"] == "no-cache"
+                assert client.get(f"/app/{name}?v=11").content == asset.content
 
 
 def test_missing_frontend_is_reported(tmp_path):
@@ -574,7 +617,10 @@ def test_search_history_user_scoped_and_deletion(tmp_path, monkeypatch):
 
 def test_playlists_crud_and_user_isolation(tmp_path):
     app = create_app(db_path=tmp_path / "api.db")
-    track_a = {"user_id": 42, "track_id": "yt:a", "title": "Song A", "artist": "A"}
+    track_a = {
+        "user_id": 42, "track_id": "yt:a", "title": "Song A", "artist": "A",
+        "thumbnail": "https://i.ytimg.com/vi/abcdefghijk/hqdefault.jpg",
+    }
     track_b = {"user_id": 42, "track_id": "yt:b", "title": "Song B"}
 
     with TestClient(app) as client:
@@ -614,6 +660,7 @@ def test_playlists_crud_and_user_isolation(tmp_path):
         assert listing.status_code == 200
         assert len(listing.json()) == 1
         assert listing.json()[0]["track_count"] == 2
+        assert listing.json()[0]["covers"] == [track_a["thumbnail"], ""]
 
         tracks = client.get(
             f"/api/playlists/{playlist_id}/tracks", params={"user_id": 42}
@@ -878,16 +925,9 @@ def test_wave_mood_endpoint_uses_service(tmp_path, monkeypatch):
         ]
 
     async def fake_trending(limit: int):
-        return [
-            {
-                "track_id": f"chart-{index}",
-                "title": f"Chart {index}",
-                "artist": "Chart",
-                "duration": 180,
-                "thumbnail": "",
-            }
-            for index in range(limit)
-        ]
+        # The app warms the chart on startup. A nonempty chart must not
+        # turn a failed mood request into a successful response.
+        return [{"track_id": "chart", "title": "Chart hit"}]
 
     async def failing_mood(vibe: str, limit: int):
         raise AudioServiceError("Сборка волны заняла слишком много времени")
@@ -908,11 +948,7 @@ def test_wave_mood_endpoint_uses_service(tmp_path, monkeypatch):
         )
         assert bad_vibe.status_code == 422
 
-        async def empty_trending(limit: int):
-            return []
-
         monkeypatch.setattr(api_module, "get_wave_by_mood", failing_mood)
-        monkeypatch.setattr(api_module, "get_trending_tracks", empty_trending)
         broken = client.get("/api/wave/mood", params={"vibe": "sad"})
         assert broken.status_code == 502
 
@@ -1094,6 +1130,9 @@ def test_wave_mood_profile_pool_is_randomized(tmp_path, monkeypatch):
 
     import random as random_module
 
+    audio_service._mood_categories_cache.clear()
+    audio_service._mood_playlist_ids_cache.clear()
+    audio_service._mood_playlist_tracks_cache.clear()
     rng_state = random_module.getstate()
     try:
         favorites = [
@@ -1121,8 +1160,8 @@ def test_wave_mood_profile_pool_is_randomized(tmp_path, monkeypatch):
                 }
             if method_name == "get_mood_playlists":
                 return [
-                    {"playlistId": "PL-1"},
-                    {"playlistId": "PL-2"},
+                    {"playlistId": "RDCL-1", "title": "Lofi Loft"},
+                    {"playlistId": "RDCL-2", "title": "Ambient Focus"},
                 ]
             if method_name == "get_playlist":
                 pid = args[0]
@@ -1144,13 +1183,6 @@ def test_wave_mood_profile_pool_is_randomized(tmp_path, monkeypatch):
 
         monkeypatch.setattr(audio_service, "_ytmusic_call_sync", fake_ytm_call)
 
-        async def empty_deezer(*args, **kwargs):
-            return []
-
-        monkeypatch.setattr(
-            audio_service, "_fetch_deezer_mood_radio_tracks", empty_deezer
-        )
-
         random_module.seed(1)
         batch = asyncio.run(get_wave_by_mood("calm", limit=18))
         assert len(batch) == 18
@@ -1163,6 +1195,9 @@ def test_wave_mood_profile_pool_is_randomized(tmp_path, monkeypatch):
             asyncio.run(get_wave_by_mood("unknown-vibe", limit=5))
     finally:
         random_module.setstate(rng_state)
+        audio_service._mood_categories_cache.clear()
+        audio_service._mood_playlist_ids_cache.clear()
+        audio_service._mood_playlist_tracks_cache.clear()
 
 
 def test_wave_favorite_parser_and_title_dedupe():
@@ -1724,8 +1759,8 @@ def test_create_runtime_app_lifespan_starts_cleanly(tmp_path, monkeypatch):
 
     monkeypatch.setattr(
         main_module,
-        "get_trending_tracks",
-        lambda limit=20: asyncio.sleep(0, result=[]),
+        "get_trending_page",
+        lambda offset=0, limit=20: asyncio.sleep(0, result={}),
     )
     settings = Settings(
         bot_token="",
@@ -1740,3 +1775,533 @@ def test_create_runtime_app_lifespan_starts_cleanly(tmp_path, monkeypatch):
         assert client.get("/health").json() == {"status": "ok"}
         assert client.get("/api/health").json()["database"] == "ok"
         assert client.get("/app/").status_code == 200
+
+
+def test_trending_paginated_endpoint_returns_slices_and_has_more(tmp_path, monkeypatch):
+    app = create_app(db_path=tmp_path / "api.db")
+    pool = [
+        {
+            "track_id": f"trk_{i:03d}",
+            "title": f"Top Hit {i}",
+            "artist": f"Artist {i}",
+            "duration": 180 + (i % 60),
+            "thumbnail": "",
+        }
+        for i in range(45)
+    ]
+
+    async def fake_trending_page(offset: int = 0, limit: int = 20):
+        chunk = pool[offset : offset + limit]
+        return {
+            "items": chunk,
+            "offset": offset,
+            "limit": limit,
+            "total": len(pool),
+            "has_more": offset + len(chunk) < len(pool),
+        }
+
+    monkeypatch.setattr(api_module, "get_trending_page", fake_trending_page)
+
+    with TestClient(app) as client:
+        p1 = client.get("/api/trending", params={"offset": 0, "limit": 20})
+        assert p1.status_code == 200
+        d1 = p1.json()
+        assert len(d1["items"]) == 20
+        assert d1["total"] == 45
+        assert d1["has_more"] is True
+
+        p2 = client.get("/api/trending", params={"offset": 20, "limit": 20})
+        assert p2.status_code == 200
+        d2 = p2.json()
+        assert len(d2["items"]) == 20
+        assert d2["has_more"] is True
+
+        p3 = client.get("/api/trending", params={"offset": 40, "limit": 20})
+        assert p3.status_code == 200
+        d3 = p3.json()
+        assert len(d3["items"]) == 5
+        assert d3["has_more"] is False
+
+
+def test_wave_endpoints_forward_and_filter_exclude_ids(tmp_path, monkeypatch):
+    app = create_app(db_path=tmp_path / "api.db")
+
+    async def fake_mood(vibe, limit=15, favorites=None, exclude_ids=None):
+        excluded = set(exclude_ids or ())
+        return [
+            {
+                "track_id": f"m_{i}",
+                "title": f"Mood {i}",
+                "artist": f"Artist {i}",
+                "duration": 200,
+                "thumbnail": "",
+            }
+            for i in range(6)
+            if f"m_{i}" not in excluded
+        ][:limit]
+
+    async def fake_personal(favorites, limit=15, exclude_ids=None):
+        excluded = set(exclude_ids or ())
+        return [
+            {
+                "track_id": f"p_{i}",
+                "title": f"Personal {i}",
+                "artist": f"Singer {i}",
+                "duration": 200,
+                "thumbnail": "",
+            }
+            for i in range(6)
+            if f"p_{i}" not in excluded
+        ][:limit]
+
+    monkeypatch.setattr(api_module, "get_wave_by_mood", fake_mood)
+    monkeypatch.setattr(api_module, "get_wave_personalized", fake_personal)
+
+    with TestClient(app) as client:
+        r_mood = client.get(
+            "/api/wave/mood",
+            params={"vibe": "energetic", "limit": 10, "exclude": "m_0,m_2"},
+        )
+        assert r_mood.status_code == 200
+        mood_ids = [item["track_id"] for item in r_mood.json()]
+        assert "m_0" not in mood_ids
+        assert "m_2" not in mood_ids
+
+        r_pers = client.get(
+            "/api/wave/personalized",
+            params={"user_id": 7, "limit": 10, "exclude": "p_1,p_4"},
+        )
+        assert r_pers.status_code == 200
+        pers_ids = [item["track_id"] for item in r_pers.json()]
+        assert "p_1" not in pers_ids
+        assert "p_4" not in pers_ids
+
+
+def test_single_track_download_endpoints_work_without_favorites(tmp_path, monkeypatch):
+    app = create_app(db_path=tmp_path / "api.db")
+    audio_file = tmp_path / "cached_track.m4a"
+    audio_file.write_bytes(b"FAKE-M4A-DATA-12345")
+
+    async def fake_cached(track_id: str):
+        return audio_file
+
+    monkeypatch.setattr(api_module, "get_cached_audio_file", fake_cached)
+
+    with TestClient(app) as client:
+        # Works even when track is not in favorites at all.
+        resp = client.get(
+            "/api/download",
+            params={
+                "track_id": "dQw4w9WgXcQ",
+                "title": "Ночной полёт",
+                "artist": "Кино",
+            },
+        )
+        assert resp.status_code == 200
+        assert resp.content == b"FAKE-M4A-DATA-12345"
+        cd = resp.headers["content-disposition"]
+        assert cd.startswith("attachment;")
+        assert "filename*=UTF-8''" in cd
+        assert ".m4a" in cd
+
+        path_resp = client.get(
+            "/api/tracks/dQw4w9WgXcQ/download",
+            params={"title": "Test Song", "artist": "Tester"},
+        )
+        assert path_resp.status_code == 200
+        assert 'filename="Tester - Test Song.m4a"' in path_resp.headers["content-disposition"]
+
+
+def test_single_track_telegram_download_requires_auth_and_sends_audio(tmp_path, monkeypatch):
+    app = create_app(db_path=tmp_path / "api.db")
+    audio_file = tmp_path / "tg_track.m4a"
+    audio_file.write_bytes(b"AUDIO-BYTES")
+
+    async def fake_cached(track_id: str):
+        return audio_file
+
+    monkeypatch.setattr(api_module, "get_cached_audio_file", fake_cached)
+    monkeypatch.setattr(api_module, "get_bot_token", lambda: AUTH_BOT_TOKEN)
+    auth = {"Authorization": f"tma {_signed_init_data(555)}"}
+
+    with TestClient(app) as client:
+        # Unauthenticated request must fail when BOT_TOKEN is configured.
+        no_auth = client.post(
+            "/api/download/telegram",
+            json={"track_id": "abc123", "title": "Song", "artist": "Artist"},
+        )
+        assert no_auth.status_code == 401
+
+        # Without running bot -> 503.
+        no_bot = client.post(
+            "/api/download/telegram",
+            headers=auth,
+            json={"track_id": "abc123", "title": "Song", "artist": "Artist"},
+        )
+        assert no_bot.status_code == 503
+
+        sent_calls = []
+
+        class FakeBot:
+            async def send_audio(self, **kwargs):
+                sent_calls.append(kwargs)
+                return object()
+
+        app.state.bot = FakeBot()
+        ok = client.post(
+            "/api/download/telegram",
+            headers=auth,
+            json={
+                "track_id": "abc123",
+                "title": "My Track",
+                "artist": "My Artist",
+                "duration": 215,
+            },
+        )
+        assert ok.status_code == 200
+        body = ok.json()
+        assert body["sent"] is True
+        assert body["track_id"] == "abc123"
+        assert len(sent_calls) == 1
+        assert sent_calls[0]["chat_id"] == 555
+        assert sent_calls[0]["title"] == "My Track"
+        assert sent_calls[0]["performer"] == "My Artist"
+        assert sent_calls[0]["duration"] == 215
+
+
+def test_favorites_zip_download_packages_available_tracks(tmp_path, monkeypatch):
+    app = create_app(db_path=tmp_path / "api.db")
+    monkeypatch.setattr(api_module, "get_bot_token", lambda: AUTH_BOT_TOKEN)
+    auth = {"Authorization": f"tma {_signed_init_data(42)}"}
+
+    file1 = tmp_path / "one.m4a"
+    file1.write_bytes(b"TRACK-ONE-BYTES")
+    file2 = tmp_path / "two.mp3"
+    file2.write_bytes(b"TRACK-TWO-BYTES")
+
+    async def fake_cached(track_id: str):
+        if track_id == "bad_track":
+            raise AudioServiceError("unavailable")
+        if track_id == "t1":
+            return file1
+        return file2
+
+    monkeypatch.setattr(api_module, "get_cached_audio_file", fake_cached)
+
+    with TestClient(app) as client:
+        assert client.get("/api/favorites/download").status_code == 401
+        assert client.get("/api/favorites/download", headers=auth).status_code == 400
+
+        for item in [
+            {"track_id": "t1", "title": "First", "artist": "Artist A"},
+            {"track_id": "bad_track", "title": "Broken", "artist": "Nobody"},
+            {"track_id": "t2", "title": "Second", "artist": "Artist B"},
+        ]:
+            assert (
+                client.post("/api/favorites", headers=auth, json=item).status_code == 200
+            )
+
+        zip_resp = client.get("/api/favorites/download", headers=auth)
+        assert zip_resp.status_code == 200
+        assert zip_resp.headers["content-type"] == "application/zip"
+        assert "favorites.zip" in zip_resp.headers["content-disposition"]
+
+        with zipfile.ZipFile(io.BytesIO(zip_resp.content), "r") as zf:
+            names = sorted(zf.namelist())
+            assert names == ["Artist A - First.m4a", "Artist B - Second.mp3"]
+            assert zf.read("Artist A - First.m4a") == b"TRACK-ONE-BYTES"
+            assert zf.read("Artist B - Second.mp3") == b"TRACK-TWO-BYTES"
+
+
+def test_favorites_bulk_telegram_download_progress_retry_and_lock(tmp_path, monkeypatch):
+    app = create_app(db_path=tmp_path / "api.db")
+    monkeypatch.setattr(api_module, "BULK_TELEGRAM_SEND_DELAY_SECONDS", 0.0)
+    monkeypatch.setattr(api_module, "get_bot_token", lambda: AUTH_BOT_TOKEN)
+    auth = {"Authorization": f"tma {_signed_init_data(888)}"}
+
+    file_ok = tmp_path / "ok.m4a"
+    file_ok.write_bytes(b"GOOD-AUDIO")
+
+    async def fake_cached(track_id: str):
+        if track_id == "broken":
+            raise AudioServiceError("cannot fetch")
+        return file_ok
+
+    monkeypatch.setattr(api_module, "get_cached_audio_file", fake_cached)
+
+    attempts = {"count": 0, "chats": []}
+    hold_send = threading.Event()
+
+    class SlowRetryBot:
+        async def send_audio(self, **kwargs):
+            attempts["count"] += 1
+            if attempts["count"] == 1:
+                # Simulate Telegram FloodWait -> must retry without failing track.
+                class _DummyMethod:
+                    __api_method__ = "sendAudio"
+
+                raise TelegramRetryAfter(_DummyMethod(), "retry", retry_after=0)
+            if attempts["count"] == 2:
+                # Wait briefly until test verifies duplicate launch guard.
+                for _ in range(100):
+                    if hold_send.is_set():
+                        break
+                    await asyncio.sleep(0.01)
+            attempts["chats"].append((kwargs["chat_id"], kwargs.get("title")))
+            return object()
+
+    with TestClient(app) as client:
+        # Missing bot -> 503 even before favorites check.
+        assert (
+            client.post("/api/favorites/download/telegram", headers=auth).status_code
+            == 503
+        )
+
+        app.state.bot = SlowRetryBot()
+        # Empty favorites -> 400.
+        assert (
+            client.post("/api/favorites/download/telegram", headers=auth).status_code
+            == 400
+        )
+
+        for item in [
+            {"track_id": "ok_1", "title": "Alpha", "artist": "One"},
+            {"track_id": "broken", "title": "Dead", "artist": "Two"},
+            {"track_id": "ok_2", "title": "Beta", "artist": "Three"},
+        ]:
+            assert (
+                client.post("/api/favorites", headers=auth, json=item).status_code == 200
+            )
+
+        started = client.post("/api/favorites/download/telegram", headers=auth)
+        assert started.status_code == 200
+        start_body = started.json()
+        assert start_body["status"] == "running"
+        assert start_body["total"] == 3
+        assert start_body["already_running"] is False
+
+        # Re-triggering while active must return already_running=True instead of starting a 2nd job.
+        duplicate = client.post("/api/favorites/download/telegram", headers=auth)
+        assert duplicate.status_code == 200
+        assert duplicate.json()["already_running"] is True
+
+        hold_send.set()
+        final_status = None
+        for _ in range(40):
+            st = client.get(
+                "/api/favorites/download/telegram/status", headers=auth
+            ).json()
+            if st["status"] != "running":
+                final_status = st
+                break
+            time.sleep(0.05)
+
+        assert final_status is not None
+        assert final_status["status"] == "completed"
+        assert final_status["total"] == 3
+        assert final_status["processed"] == 3
+        assert final_status["sent"] == 2
+        assert final_status["failed"] == 1
+        assert len(final_status["errors"]) == 1
+
+
+def test_frontend_surfaces_downloads_and_pagination(tmp_path):
+    app = create_app(db_path=tmp_path / "api.db")
+
+    with TestClient(app) as client:
+        index = client.get("/app/").text
+        script = client.get("/app/app.js").text
+        styles = client.get("/app/style.css").text
+
+        assert 'id="trending-more"' in index
+        assert 'id="trending-more-btn"' in index
+        assert 'id="favorites-download-all"' in index
+        assert 'id="full-download"' in index
+        assert 'id="app-toast"' in index
+        assert re.search(r'\./assets/[0-9a-f]{16}/style\.css"', index)
+        assert re.search(r'\./assets/[0-9a-f]{16}/app\.js"', index)
+        assert 'id="wave-sentinel"' in index
+        assert 'id="wave-more-btn"' in index
+
+        # Expanded player header symmetry: left group holds collapse + download before center status.
+        assert 'class="full-player__left"' in index
+        left_pos = index.index('class="full-player__left"')
+        collapse_pos = index.index('id="collapse-player"')
+        dl_pos = index.index('id="full-download"')
+        status_pos = index.index('class="full-player__status"')
+        actions_pos = index.index('class="full-player__actions"')
+        add_pl_pos = index.index('id="full-add-playlist"')
+        like_pos = index.index('id="full-like"')
+        assert left_pos < collapse_pos < dl_pos < status_pos < actions_pos < add_pl_pos < like_pos
+
+        assert 'id="action-menu"' in index
+        assert 'id="action-items"' in index
+        assert "track-card__more" in script
+        assert "showTrackActions(track)" in script
+        assert "/api/trending?offset=" in script
+        assert "/api/download" in script
+        assert "/api/download/telegram" in script
+        assert "/api/favorites/download" in script
+        assert "IntersectionObserver" in script
+
+        assert ".track-card__more" in styles
+        assert ".favorites-toolbar" in styles
+        assert ".trending-more" in styles
+        assert ".full-player__left" in styles
+        assert "grid-template-columns: minmax(0, 1fr) minmax(0, auto) minmax(0, 1fr);" in styles
+
+
+def test_download_endpoints_convert_webm_and_opus_to_mp3_and_cleanup(
+    tmp_path, monkeypatch
+):
+    import backend.audio_service as audio_service
+
+    app = create_app(db_path=tmp_path / "api.db")
+    monkeypatch.setattr(api_module, "get_bot_token", lambda: AUTH_BOT_TOKEN)
+    auth = {"Authorization": f"tma {_signed_init_data(777)}"}
+
+    webm_file = tmp_path / "cached_song.webm"
+    webm_file.write_bytes(b"\x1a\x45\xdf\xa3fake-webm")
+    opus_file = tmp_path / "cached_song.opus"
+    opus_file.write_bytes(b"OggSfake-opus")
+    m4a_file = tmp_path / "cached_song.m4a"
+    m4a_file.write_bytes(b"\x00\x00\x00\x1cftypM4A \x00\x00\x00\x00m4a-bytes")
+
+    async def fake_cached(track_id: str):
+        if track_id == "opus_id":
+            return opus_file
+        if track_id == "m4a_id":
+            return m4a_file
+        return webm_file
+
+    temp_outputs = []
+    ffmpeg_calls = []
+
+    class SuccessProc:
+        returncode = 0
+
+        async def communicate(self):
+            return b"", b""
+
+        def kill(self):
+            pass
+
+    async def fake_exec(*cmd, **kwargs):
+        ffmpeg_calls.append(cmd)
+        out_path = audio_service.Path(cmd[-1])
+        temp_outputs.append(out_path)
+        out_path.write_bytes(b"ID3\x04\x00\x00\x00\x00\x00\x00converted-mp3-data")
+        return SuccessProc()
+
+    monkeypatch.setattr(api_module, "get_cached_audio_file", fake_cached)
+    monkeypatch.setattr(audio_service.shutil, "which", lambda _name: "ffmpeg")
+    monkeypatch.setattr(audio_service.asyncio, "create_subprocess_exec", fake_exec)
+
+    with TestClient(app) as client:
+        # 1. Single HTTP download for .webm -> returns MP3 and cleans up temp file.
+        dl = client.get(
+            "/api/download",
+            params={"track_id": "webm_id", "title": "Track One", "artist": "Band"},
+        )
+        assert dl.status_code == 200
+        assert dl.headers["content-type"] == "audio/mpeg"
+        assert 'filename="Band - Track One.mp3"' in dl.headers["content-disposition"]
+        assert ".webm" not in dl.headers["content-disposition"]
+        assert dl.content.startswith(b"ID3")
+        assert len(temp_outputs) == 1
+        assert not temp_outputs[-1].exists()
+
+        # 2. Single HTTP download for .m4a -> skips ffmpeg cleanly.
+        calls_before_m4a = len(ffmpeg_calls)
+        dl_m4a = client.get(
+            "/api/tracks/m4a_id/download",
+            params={"title": "Native M4A", "artist": "Band"},
+        )
+        assert dl_m4a.status_code == 200
+        assert dl_m4a.headers["content-type"] == "audio/mp4"
+        assert 'filename="Band - Native M4A.m4a"' in dl_m4a.headers["content-disposition"]
+        assert len(ffmpeg_calls) == calls_before_m4a
+
+        # A browser can request a compatible stream for either source format.
+        for tid, source in (("webm_id", webm_file), ("m4a_id", m4a_file)):
+            native = client.get("/api/stream", params={"track_id": tid})
+            assert native.content == source.read_bytes()
+            stream = client.get("/api/stream", params={"track_id": tid, "compat": "mp3"})
+            assert stream.status_code == 200
+            assert stream.headers["content-type"] == "audio/mpeg"
+            assert "content-disposition" not in stream.headers
+            assert stream.content.startswith(b"ID3")
+            assert not temp_outputs[-1].exists()
+            assert source.exists()
+        assert len(ffmpeg_calls) == calls_before_m4a + 2
+
+        # 3. Single Telegram download for .opus -> sends .mp3 and cleans temp file.
+        sent_single = []
+
+        class RecordingBot:
+            async def send_audio(self, **kwargs):
+                audio_input = kwargs["audio"]
+                sent_single.append(
+                    {
+                        "filename": audio_input.filename,
+                        "path": audio_service.Path(audio_input.path),
+                        "bytes": audio_service.Path(audio_input.path).read_bytes(),
+                    }
+                )
+                return object()
+
+        app.state.bot = RecordingBot()
+        tg_single = client.post(
+            "/api/download/telegram",
+            headers=auth,
+            json={"track_id": "opus_id", "title": "Opus Track", "artist": "Voice"},
+        )
+        assert tg_single.status_code == 200
+        assert tg_single.json()["filename"] == "Voice - Opus Track.mp3"
+        assert sent_single[-1]["filename"] == "Voice - Opus Track.mp3"
+        assert sent_single[-1]["bytes"].startswith(b"ID3")
+        assert not temp_outputs[-1].exists()
+
+        # 4. Bulk ZIP download mixes converted .webm/.opus (.mp3) and native .m4a.
+        for item in [
+            {"track_id": "webm_id", "title": "Zip Webm", "artist": "A1"},
+            {"track_id": "opus_id", "title": "Zip Opus", "artist": "A2"},
+            {"track_id": "m4a_id", "title": "Zip M4A", "artist": "A3"},
+        ]:
+            assert client.post("/api/favorites", headers=auth, json=item).status_code == 200
+
+        zip_resp = client.get("/api/favorites/download", headers=auth)
+        assert zip_resp.status_code == 200
+        with zipfile.ZipFile(io.BytesIO(zip_resp.content), "r") as zf:
+            names = sorted(zf.namelist())
+            assert names == [
+                "A1 - Zip Webm.mp3",
+                "A2 - Zip Opus.mp3",
+                "A3 - Zip M4A.m4a",
+            ]
+            assert all(not n.endswith((".webm", ".opus")) for n in names)
+            assert zf.read("A1 - Zip Webm.mp3").startswith(b"ID3")
+            assert zf.read("A2 - Zip Opus.mp3").startswith(b"ID3")
+        assert all(not p.exists() for p in temp_outputs)
+
+        # 5. Bulk Telegram download converts .webm/.opus to .mp3 and cleans temp files.
+        sent_single.clear()
+        monkeypatch.setattr(api_module, "BULK_TELEGRAM_SEND_DELAY_SECONDS", 0.0)
+        bulk = client.post("/api/favorites/download/telegram", headers=auth)
+        assert bulk.status_code == 200
+        for _ in range(40):
+            st = client.get(
+                "/api/favorites/download/telegram/status", headers=auth
+            ).json()
+            if st["status"] != "running":
+                assert st["status"] == "completed"
+                assert st["sent"] == 3
+                break
+            time.sleep(0.05)
+        bulk_filenames = sorted(item["filename"] for item in sent_single)
+        assert bulk_filenames == [
+            "A1 - Zip Webm.mp3",
+            "A2 - Zip Opus.mp3",
+            "A3 - Zip M4A.m4a",
+        ]
+        assert all(not p.exists() for p in temp_outputs)

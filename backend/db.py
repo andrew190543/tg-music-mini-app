@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 from pathlib import Path
 from typing import Any
 
@@ -307,7 +308,16 @@ class Database:
                     p.user_id,
                     p.title,
                     p.created_at,
-                    COUNT(pt.track_id) AS track_count
+                    COUNT(pt.track_id) AS track_count,
+                    (
+                        SELECT json_group_array(thumbnail)
+                        FROM (
+                            SELECT thumbnail FROM playlist_tracks
+                            WHERE playlist_id = p.id
+                            ORDER BY position
+                            LIMIT 4
+                        )
+                    ) AS covers
                 FROM playlists p
                 LEFT JOIN playlist_tracks pt ON pt.playlist_id = p.id
                 WHERE p.user_id = ?
@@ -318,7 +328,7 @@ class Database:
             )
             rows = await cursor.fetchall()
             await cursor.close()
-            return [dict(row) for row in rows]
+            return [dict(row, covers=json.loads(row["covers"])) for row in rows]
 
     async def playlist_owned(self, user_id: int, playlist_id: int) -> bool:
         async with self._lock:

@@ -5,6 +5,7 @@ from __future__ import annotations
 import html
 import logging
 from collections.abc import Callable
+from urllib.parse import urlsplit
 
 from aiogram import Bot, Router
 from aiogram.enums import ParseMode
@@ -17,6 +18,8 @@ from aiogram.types import (
     Message,
     WebAppInfo,
 )
+
+from backend.frontend import load_frontend
 
 logger = logging.getLogger(__name__)
 
@@ -48,7 +51,7 @@ def build_player_url(webapp_url: str) -> str | None:
     ``WEBAPP_URL`` is documented as a base HTTPS URL. Telegram only accepts
     HTTPS URLs for WebApp buttons, so plain-HTTP values are rejected.
 
-    The URL must end with a trailing slash (``/app/``). The devtunnel relay
+    The path must end with a trailing slash (``/app/``). The devtunnel relay
     misdirects the ``/app`` → ``/app/`` slash redirect to ``localhost:8080``
     once the phishing-protection cookie is set, which breaks the first Mini
     App open in a browser that replays the original request on reload.
@@ -58,9 +61,13 @@ def build_player_url(webapp_url: str) -> str | None:
     if not url.lower().startswith("https://"):
         return None
 
-    if url.lower().endswith("/app"):
-        return f"{url}/"
-    return f"{url}/app/"
+    parts = urlsplit(url)
+    path = parts.path.rstrip("/")
+    if not path.lower().endswith("/app"):
+        path += "/app"
+    revision, _ = load_frontend()
+    query = f"{parts.query}&" if parts.query else ""
+    return parts._replace(path=f"{path}/", query=f"{query}v={revision}").geturl()
 
 
 def build_player_keyboard(webapp_url: str) -> InlineKeyboardMarkup | None:

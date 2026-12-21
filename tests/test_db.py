@@ -79,6 +79,7 @@ async def test_playlists_crud_and_ownership(database):
     listed = await database.list_playlists(1)
     assert len(listed) == 1
     assert listed[0]["track_count"] == 0
+    assert listed[0]["covers"] == []
 
     assert await database.add_track_to_playlist(1, playlist["id"], TRACK) is True
     assert await database.add_track_to_playlist(1, playlist["id"], TRACK) is False
@@ -108,6 +109,20 @@ async def test_playlists_crud_and_ownership(database):
     assert await database.delete_playlist(1, playlist["id"]) is True
     assert await database.list_playlists(1) == []
     assert await database.list_playlist_tracks(1, playlist["id"]) is None
+
+
+async def test_playlist_covers_follow_track_order_and_stop_at_four(database):
+    playlist = await database.create_playlist(1, "Mix")
+    for n in range(6):
+        track = dict(TRACK, track_id=f"t{n}", thumbnail=f"https://example.com/{n}.jpg")
+        await database.add_track_to_playlist(1, playlist["id"], track)
+    await database.remove_track_from_playlist(1, playlist["id"], "t1")
+    listed = await database.list_playlists(1)
+    assert listed[0]["track_count"] == 5
+    assert listed[0]["covers"] == [
+        f"https://example.com/{n}.jpg" for n in (0, 2, 3, 4)
+    ]
+    assert await database.list_playlists(2) == []
 
 
 async def test_playlist_requires_title(database):

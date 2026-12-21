@@ -50,7 +50,7 @@ def test_check_telegram_menu_accepts_app_trailing_slash_and_masks_token(
             "result": {
                 "type": "web_app",
                 "text": "Плеер",
-                "web_app": {"url": "https://example.trycloudflare.com/app/"},
+                "web_app": {"url": "https://example.trycloudflare.com/app/?v=abc123"},
             },
         }
     ).encode("utf-8")

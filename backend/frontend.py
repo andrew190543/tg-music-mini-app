@@ -1,0 +1,51 @@
+"""Use the same Mini App revision for Telegram buttons and browser assets."""
+
+import asyncio
+import hashlib
+from functools import lru_cache
+from pathlib import Path
+
+from fastapi.responses import HTMLResponse, Response
+from fastapi.staticfiles import StaticFiles
+from starlette.types import Scope
+
+from config import BASE_DIR
+
+FRONTEND_DIR = BASE_DIR / "frontend"
+ASSETS = ("style.css", "app.js")
+
+
+@lru_cache(maxsize=4)
+def _read_frontend(directory: Path, _file_stats: tuple) -> tuple[str, str]:
+    """Read the three files once per edit, not once per chat menu refresh."""
+    index = (directory / "index.html").read_bytes()
+    digest = hashlib.sha256()
+    digest.update(index)
+    for name in ASSETS:
+        digest.update((directory / name).read_bytes())
+    revision = digest.hexdigest()[:16]
+    page = index.decode("utf-8")
+    for name in ASSETS:
+        page = page.replace(f'"./{name}"', f'"./assets/{revision}/{name}"')
+    return revision, page
+
+
+def load_frontend(directory: Path = FRONTEND_DIR) -> tuple[str, str]:
+    stats = [(directory / name).stat() for name in ("index.html", *ASSETS)]
+    return _read_frontend(directory, tuple((s.st_mtime_ns, s.st_size) for s in stats))
+
+
+class FrontendFiles(StaticFiles):
+    """Refresh the entry page and keep old direct asset links working."""
+
+    async def get_response(self, path: str, scope: Scope) -> Response:
+        if path in (".", "index.html") and scope["method"] in ("GET", "HEAD"):
+            _, page = await asyncio.to_thread(load_frontend, Path(self.directory))
+            return HTMLResponse(page, headers={"Cache-Control": "no-store"})
+
+        parts = Path(path).parts
+        if len(parts) == 3 and parts[0] == "assets" and parts[2] in ASSETS:
+            path = parts[2]
+        response = await super().get_response(path, scope)
+        response.headers["Cache-Control"] = "no-cache"
+        return response

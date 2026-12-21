@@ -21,7 +21,7 @@ from fastapi import FastAPI
 from backend.api import create_app
 from backend.audio_service import (
     close_stream_client,
-    get_trending_tracks,
+    get_trending_page,
     request_audio_service_shutdown,
     reset_audio_service_shutdown,
 )
@@ -76,6 +76,10 @@ def _build_bot_session(proxy_url: str | None) -> AiohttpSession | None:
         normalized = f"http://{normalized}"
     if normalized.lower().startswith(("http://", "https://")):
         return _HttpProxyAiohttpSession(normalized)
+    if normalized.lower().startswith("socks5h://"):
+        # python-socks resolves names via SOCKS5 by default but rejects the
+        # socks5h scheme used by yt-dlp when both services share one proxy.
+        normalized = "socks5://" + normalized[len("socks5h://"):]
     try:
         return AiohttpSession(proxy=normalized)
     except RuntimeError:
@@ -135,7 +139,9 @@ async def _watch_menu_button(bot: Bot) -> None:
             await refresh_known_menu_buttons(bot, get_webapp_url())
 
 
-async def _run_bot_polling(settings: Settings) -> None:
+async def _run_bot_polling(
+    settings: Settings, app: FastAPI | None = None
+) -> None:
     """Run aiogram polling in the background while the token is configured."""
     if not settings.bot_enabled:
         logger.warning(
@@ -149,6 +155,8 @@ async def _run_bot_polling(settings: Settings) -> None:
 
     while True:
         bot = create_bot(settings.bot_token, settings.bot_proxy_url)
+        if app is not None:
+            app.state.bot = bot
         menu_watcher: asyncio.Task[None] | None = None
         try:
             await sync_menu_button(bot)
@@ -181,6 +189,8 @@ async def _run_bot_polling(settings: Settings) -> None:
                 delay,
             )
         finally:
+            if app is not None and getattr(app.state, "bot", None) is bot:
+                app.state.bot = None
             if menu_watcher is not None:
                 menu_watcher.cancel()
                 with contextlib.suppress(asyncio.CancelledError, Exception):
@@ -201,12 +211,13 @@ def build_lifespan(settings: Settings):
         database = Database(settings.db_path)
         await database.connect()
         app.state.db = database
+        app.state.bot = None
 
         warm_task = asyncio.create_task(
-            get_trending_tracks(20), name="trending-warmup"
+            get_trending_page(0, 20), name="trending-warmup"
         )
         bot_task = asyncio.create_task(
-            _run_bot_polling(settings), name="telegram-bot-polling"
+            _run_bot_polling(settings, app=app), name="telegram-bot-polling"
         )
         try:
             yield
@@ -214,6 +225,11 @@ def build_lifespan(settings: Settings):
             request_audio_service_shutdown()
             warm_task.cancel()
             bot_task.cancel()
+            for task in list(getattr(app.state, "bulk_download_tasks", {}).values()):
+                task.cancel()
+            for task in list(getattr(app.state, "bulk_download_tasks", {}).values()):
+                with contextlib.suppress(asyncio.CancelledError, Exception):
+                    await task
             with contextlib.suppress(asyncio.CancelledError, Exception):
                 await bot_task
             with contextlib.suppress(asyncio.CancelledError, Exception):
@@ -247,9 +263,13 @@ def main() -> None:
         level=getattr(logging, settings.log_level, logging.INFO),
         format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
     )
+    # HTTPX INFO logs include full, temporary CDN URLs and their query strings.
+    logging.getLogger("httpx").setLevel(logging.WARNING)
     logging.getLogger("uvicorn.access").addFilter(_QuietProbeFilter())
 
     app = create_runtime_app(settings)
+    if settings.host in {"0.0.0.0", "127.0.0.1", "localhost"}:
+        logging.info("Mini App в браузере: http://127.0.0.1:%s/app/", settings.port)
 
     config = uvicorn.Config(
         app,
