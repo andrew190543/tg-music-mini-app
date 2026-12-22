@@ -17,7 +17,8 @@
   const PLAYER_STATE_PERSIST_MS = 5000;
   const PLAYER_STATE_MAX_QUEUE = 200;
   const SEARCH_LIMIT = 50;
-  const SEARCH_DEBOUNCE_MS = 1500;
+  const SEARCH_HISTORY_LIMIT = 4;
+  const SEARCH_DEBOUNCE_MS = 2500;
   const TRENDING_LIMIT = 20;
   const BULK_POLL_INTERVAL_MS = 1500;
   const API_TIMEOUT_MS = 35000;
@@ -39,6 +40,17 @@
 
   function isTransientStatus(status) {
     return status === 408 || status === 429 || status === 502 || status === 503 || status === 504;
+  }
+
+  async function responseError(response) {
+    const restricted = response.status === 403 && response.headers.has("X-Track-Restriction");
+    const body = restricted ? await response.json().catch(() => null) : null;
+    const error = new Error(restricted
+      ? body?.detail || "YouTube ограничил доступ к треку"
+      : `HTTP ${response.status}`);
+    error.status = response.status;
+    error.trackRestricted = restricted;
+    return error;
   }
 
   function waitMs(ms, signal) {
@@ -91,8 +103,7 @@
         });
 
         if (!response.ok) {
-          const err = new Error(`HTTP ${response.status}`);
-          err.status = response.status;
+          const err = await responseError(response);
           if (attempt < retries && isTransientStatus(response.status)) {
             lastError = err;
             await waitMs(450 * (attempt + 1), signal);
@@ -245,6 +256,16 @@
   };
 
   const audio = PlayerState.audio;
+  let selectedFromSearch = false;
+  const listening = window.createListeningTracker?.(audio, (progress) => {
+    // Keep playback independent of connection quality and analytics failures.
+    void fetch("/api/listening", {
+      method: "POST",
+      headers: apiHeaders({ "Content-Type": "application/json" }),
+      keepalive: true,
+      body: JSON.stringify({ ...progress, user_id: PlayerState.userId }),
+    }).catch(() => {});
+  });
   audio.preload = "auto";
 
   const repeatStates = ["none", "all", "one"];
@@ -284,19 +305,19 @@
 
   let appToastTimer = null;
 
-  function showAppToast(message, { error = false, durationMs = 2800, undo } = {}) {
+  function showAppToast(message, { error = false, durationMs = 2800, action, label } = {}) {
     if (!appToast || !message) {
       return;
     }
     appToast.textContent = String(message);
-    if (undo) {
+    if (action) {
       const button = document.createElement("button");
       button.type = "button";
-      button.textContent = "Вернуть";
+      button.textContent = label;
       button.addEventListener("click", () => {
         appToast.hidden = true;
         appToast.replaceChildren();
-        undo();
+        action();
       });
       appToast.append(button);
     }
@@ -312,6 +333,21 @@
         appToast.replaceChildren();
       }
     }, Math.max(1200, durationMs));
+  }
+
+  function showTrackRestriction(track, error) {
+    const id = track?.track_id || "";
+    const url = /^[a-zA-Z0-9_-]{11}$/.test(id)
+      ? `https://www.youtube.com/watch?v=${id}` : null;
+    showAppToast(error.message, {
+      error: true,
+      durationMs: 5500,
+      label: "Открыть в YouTube",
+      action: url && (() => {
+        if (tg?.initData && tg.openLink) tg.openLink(url);
+        else window.open(url, "_blank", "noopener,noreferrer");
+      }),
+    });
   }
 
   function haptic(type = "light") {
@@ -1790,13 +1826,13 @@
 
     try {
       const payload = await fetchJson(
-        authenticatedUrl("/api/search-history?limit=10"),
+        authenticatedUrl(`/api/search-history?limit=${SEARCH_HISTORY_LIMIT}`),
         { timeoutMs: 10000, retries: 0 }
       );
       searchHistoryItems = (Array.isArray(payload) ? payload : [])
         .map((item) => String(item?.query ?? "").trim())
         .filter(Boolean)
-        .slice(0, 10);
+        .slice(0, SEARCH_HISTORY_LIMIT);
       searchHistoryLoaded = true;
     } catch (error) {
       console.error("Search history load failed:", error);
@@ -1805,7 +1841,7 @@
   }
 
   function rememberSearchQuery(query) {
-    const cleaned = String(query ?? "").trim();
+    const cleaned = String(query ?? "").trim().replace(/\s+/g, " ");
     if (!cleaned) {
       return;
     }
@@ -1815,7 +1851,7 @@
     searchHistoryItems = [
       cleaned,
       ...searchHistoryItems.filter((item) => item !== cleaned),
-    ].slice(0, 10);
+    ].slice(0, SEARCH_HISTORY_LIMIT);
     searchHistoryLoaded = true;
   }
 
@@ -2236,6 +2272,11 @@
         }
         markUserPlaybackAction();
         setQueue(tracks, 0);
+      } else if (source === "personal") {
+        showWaveEmpty(
+          "Пока нет подходящих треков",
+          "Послушайте несколько треков или добавьте любимые песни в избранное и запустите волну снова."
+        );
       } else {
         showWaveEmpty(
           "Волна пуста",
@@ -2619,9 +2660,7 @@
       headers,
     });
     if (!response.ok) {
-      const err = new Error(`HTTP ${response.status}`);
-      err.status = response.status;
-      throw err;
+      throw await responseError(response);
     }
     const blob = await response.blob();
     const filename = extractFilenameFromHeaders(response.headers, fallbackName);
@@ -2700,8 +2739,12 @@
       hapticNotification("success");
       showAppToast("Трек скачан");
     } catch (error) {
-      console.error("Single track download failed:", error);
       hapticNotification("error");
+      if (error?.trackRestricted) {
+        showTrackRestriction(normalized, error);
+        return;
+      }
+      console.error("Single track download failed:", error);
       showAppToast("Не удалось скачать трек. Попробуйте ещё раз.", { error: true });
     } finally {
       downloadingTrackIds.delete(normalized.track_id);
@@ -4114,7 +4157,7 @@
       delete miniPlayerStage.dataset.swipeDir;
       miniPlayerStage.classList.remove("is-armed");
     }
-    if (appToast.querySelector("button")) {
+    if (appToast.querySelector("button") && !appToast.classList.contains("is-error")) {
       appToast.hidden = true;
       appToast.replaceChildren();
     }
@@ -4125,6 +4168,7 @@
   }
 
   function hidePlayerDock() {
+    listening?.finish();
     // Undo must also work if the user browses a different list after dismissing.
     const { queue, currentIndex, isPlaying } = PlayerState;
     const source = queueSource;
@@ -4164,7 +4208,8 @@
     if (queue[currentIndex]) {
       showAppToast("Плеер закрыт", {
         durationMs: 6500,
-        undo() {
+        label: "Вернуть",
+        action() {
           if (PlayerState.currentIndex !== -1) return;
           queueSource = source;
           queueCatalogKind = kind;
@@ -4502,7 +4547,9 @@
   let activeStreamAbort = null;
   let activeStreamTrackId = "";
 
-  async function playTrack(index, { resumePosition = 0, retryAttempt = 0 } = {}) {
+  async function playTrack(index, {
+    resumePosition = 0, retryAttempt = 0, manual = false, fromSearch = false,
+  } = {}) {
     const track = PlayerState.queue[index];
     if (!track?.track_id) {
       return;
@@ -4520,7 +4567,9 @@
       return;
     }
 
+    listening?.finish(manual && loadedTrackId !== track.track_id);
     if (retryAttempt === 0) {
+      selectedFromSearch = fromSearch;
       currentStreamRetries = 0;
     }
 
@@ -4610,6 +4659,13 @@
       }
     }
 
+    if (bgPrefetch.trackId === track.track_id && bgPrefetch.restriction) {
+      const restriction = bgPrefetch.restriction;
+      bgResetPrefetch();
+      handleAudioError(restriction);
+      return;
+    }
+
     const streamUrl = buildStreamUrl(track.track_id, retryAttempt);
     if (retryAttempt > 0 || needsWarmup) {
       const controller = new AbortController();
@@ -4622,7 +4678,7 @@
           cache: "no-store",
         });
         if (!response.ok) {
-          throw new Error("Stream HTTP " + response.status);
+          throw await responseError(response);
         }
         const blob = await response.blob();
         if (token !== playToken || PlayerState.currentIndex !== index) {
@@ -4659,6 +4715,8 @@
     if (PlayerState.currentIndex < 0) {
       return;
     }
+    listening?.finish();
+    selectedFromSearch = false;
     try {
       audio.currentTime = 0;
     } catch {
@@ -4742,7 +4800,15 @@
     return next;
   }
 
-  async function nextTrack({ fromEnded = false } = {}) {
+  function stopAtQueueEnd() {
+    audio.pause();
+    bgStopKeepAlive();
+    PlayerState.isPlaying = false;
+    renderPlayState();
+    setMediaPlaybackState("paused");
+  }
+
+  async function nextTrack({ fromEnded = false, fromError = false } = {}) {
     const length = PlayerState.queue.length;
     if (!length) {
       return;
@@ -4767,12 +4833,7 @@
       (length <= 1 ||
         (!PlayerState.isShuffle && PlayerState.currentIndex >= length - 1))
     ) {
-      audio.pause();
-      bgStopKeepAlive();
-      PlayerState.isPlaying = false;
-      renderPlayState();
-      setMediaPlaybackState("paused");
-      return;
+      return stopAtQueueEnd();
     }
 
     // Индекс, выбранный заранее: совпадает с предзагруженным треком
@@ -4781,12 +4842,7 @@
 
     if (next < 0) {
       if (fromEnded && PlayerState.repeatMode === "none" && !canExtendQueue) {
-        audio.pause();
-        bgStopKeepAlive();
-        PlayerState.isPlaying = false;
-        renderPlayState();
-        setMediaPlaybackState("paused");
-        return;
+        return stopAtQueueEnd();
       }
       next = 0;
     }
@@ -4799,6 +4855,11 @@
           return;
         }
         const grownLength = PlayerState.queue.length;
+        // Never train the profile by looping an exhausted personal wave.
+        if (grownLength <= length && waveSource === "personal" &&
+            fromEnded && PlayerState.repeatMode === "none") {
+          return stopAtQueueEnd();
+        }
         next = grownLength > length ? Math.min(next, grownLength - 1) : 0;
       } else if (isPlayingPopularCatalog()) {
         await loadMoreTrending();
@@ -4809,23 +4870,13 @@
         if (grownLength > length) {
           next = Math.min(next, grownLength - 1);
         } else if (fromEnded && PlayerState.repeatMode === "none") {
-          audio.pause();
-          bgStopKeepAlive();
-          PlayerState.isPlaying = false;
-          renderPlayState();
-          setMediaPlaybackState("paused");
-          return;
+          return stopAtQueueEnd();
         } else {
           next = 0;
         }
       } else {
         if (fromEnded && PlayerState.repeatMode === "none") {
-          audio.pause();
-          bgStopKeepAlive();
-          PlayerState.isPlaying = false;
-          renderPlayState();
-          setMediaPlaybackState("paused");
-          return;
+          return stopAtQueueEnd();
         }
         next = 0;
       }
@@ -4837,7 +4888,7 @@
       return;
     }
 
-    playTrack(next);
+    playTrack(next, { manual: !fromEnded && !fromError });
   }
 
   function prevTrack() {
@@ -4860,7 +4911,7 @@
         PlayerState.repeatMode === "all" ? length - 1 : 0;
     }
 
-    playTrack(index);
+    playTrack(index, { manual: true });
   }
 
   function handleEnded() {
@@ -4872,6 +4923,7 @@
       return;
     }
 
+    listening?.finish();
     if (PlayerState.repeatMode === "one") {
       replayCurrent();
       return;
@@ -4887,12 +4939,15 @@
       return;
     }
     failedPlayToken = token;
-    console.error("Playback failed:", audio.error?.message || error?.message, audio.error?.code);
+    listening?.finish();
+    if (!error?.trackRestricted) {
+      console.error("Playback failed:", audio.error?.message || error?.message, audio.error?.code);
+    }
     bgStopKeepAlive();
 
     const index = PlayerState.currentIndex;
     const track = PlayerState.queue[index];
-    if (track?.track_id && currentStreamRetries < MAX_STREAM_RETRIES) {
+    if (!error?.trackRestricted && track?.track_id && currentStreamRetries < MAX_STREAM_RETRIES) {
       currentStreamRetries += 1;
       setPlayerStatus("Загрузка…");
       window.setTimeout(() => {
@@ -4911,7 +4966,8 @@
     PlayerState.isPlaying = false;
     renderPlayState();
     setMediaPlaybackState("none");
-    setPlayerStatus("Ошибка загрузки трека");
+    setPlayerStatus(error?.trackRestricted ? "Трек недоступен" : "Ошибка загрузки трека");
+    if (error?.trackRestricted) showTrackRestriction(track, error);
 
     consecutiveTrackErrors += 1;
     if (
@@ -4925,7 +4981,7 @@
           PlayerState.currentIndex === index &&
           PlayerState.queue[index]?.track_id === track?.track_id
         ) {
-          void nextTrack();
+          void nextTrack({ fromError: true });
         }
       }, 1200);
     }
@@ -4991,7 +5047,10 @@
     haptic();
     markUserPlaybackAction();
     consecutiveTrackErrors = 0;
-    playTrack(index);
+    playTrack(index, {
+      manual: true,
+      fromSearch: container === trackList && Boolean(lastOnlineSearchQuery),
+    });
   }
 
   /* ---------- Background playback: предзагрузка следующего трека ---------- */
@@ -5020,6 +5079,7 @@
     promise: null,
     abort: null,
     failedAt: 0,
+    restriction: null,
   };
 
   let bgCurrentBlobUrl = null;
@@ -5044,6 +5104,7 @@
     bgPrefetch.promise = null;
     bgPrefetch.abort = null;
     bgPrefetch.failedAt = 0;
+    bgPrefetch.restriction = null;
   }
 
   function bgPrefetchValid() {
@@ -5122,7 +5183,7 @@
         headers: { Accept: "*/*" },
       });
       if (!response.ok) {
-        throw new Error(`Prefetch HTTP ${response.status}`);
+        throw await responseError(response);
       }
       let blob = await response.blob();
       if (controller.signal.aborted || bgPrefetch.abort !== controller) {
@@ -5158,7 +5219,9 @@
         }
         bgPrefetch.promise = null;
         bgPrefetch.failedAt = Date.now();
-        if (error?.name !== "AbortError") {
+        if (error?.trackRestricted) {
+          bgPrefetch.restriction = error;
+        } else if (error?.name !== "AbortError") {
           console.warn("Next-track prefetch failed:", error);
         }
       }
@@ -5183,7 +5246,7 @@
       if (bgPrefetch.blobUrl || bgPrefetch.promise) {
         return;
       }
-      if (Date.now() - bgPrefetch.failedAt < BG_PREFETCH_RETRY_MS) {
+      if (bgPrefetch.restriction || Date.now() - bgPrefetch.failedAt < BG_PREFETCH_RETRY_MS) {
         return;
       }
       bgResetPrefetch();
@@ -5604,6 +5667,10 @@
   audio.addEventListener("playing", () => {
     if (!loadedTrackId) {
       return;
+    }
+    const track = PlayerState.queue[PlayerState.currentIndex];
+    if (track?.track_id === loadedTrackId) {
+      listening?.playing(track, selectedFromSearch);
     }
     setBuffering(false);
     consecutiveTrackErrors = 0;

@@ -170,24 +170,25 @@ def test_trending_endpoint_propagates_service_results(tmp_path, monkeypatch):
 def test_frontend_revisions_follow_live_edits(tmp_path):
     index = tmp_path / "index.html"
     index.write_text(
-        '<link href="./style.css"><script src="./app.js"></script>', encoding="utf-8"
+        '<link href="./style.css"><script src="./listening.js"></script><script src="./app.js"></script>', encoding="utf-8"
     )
     (tmp_path / "style.css").write_text("body {}", encoding="utf-8")
+    (tmp_path / "listening.js").write_text("track()", encoding="utf-8")
     (tmp_path / "app.js").write_text("start()", encoding="utf-8")
     app = create_app(db_path=tmp_path / "api.db", frontend_dir=tmp_path)
     with TestClient(app) as client:
         previous = None
-        for edit in (None, "style.css", "app.js", "index.html"):
+        for edit in (None, "style.css", "listening.js", "app.js", "index.html"):
             if edit:
                 with (tmp_path / edit).open("a", encoding="utf-8") as file:
                     file.write(" ")
             page = client.get("/app/?v=old")
             assert page.headers["cache-control"] == "no-store"
             assert page.text == client.get("/app/index.html").text
-            paths = re.findall(r'\./assets/([0-9a-f]{16})/(style\.css|app\.js)', page.text)
-            assert [name for _, name in paths] == ["style.css", "app.js"]
+            paths = re.findall(r'\./assets/([0-9a-f]{16})/(style\.css|listening\.js|app\.js)', page.text)
+            assert [name for _, name in paths] == ["style.css", "listening.js", "app.js"]
             revision = paths[0][0]
-            assert revision == paths[1][0] and revision != previous
+            assert all(key == revision for key, _ in paths) and revision != previous
             previous = revision
             for _, name in paths:
                 asset = client.get(f"/app/assets/{revision}/{name}")
@@ -299,6 +300,37 @@ def test_stream_endpoint_serves_cached_file_with_range(tmp_path, monkeypatch):
         assert suffix.status_code == 206
         assert suffix.content == b"0123456789"
         assert suffix.headers["content-range"] == "bytes 90-99/100"
+
+
+def test_stream_and_download_report_youtube_age_restriction(tmp_path, monkeypatch):
+    from backend import audio_service
+
+    cache_dir = tmp_path / "cache"
+    cache_dir.mkdir()
+    calls = []
+
+    def restricted(url, params):
+        calls.append(url)
+        return {"availability": "needs_auth", "age_limit": 18, "formats": []}
+
+    monkeypatch.setattr(audio_service, "_audio_cache_dir", lambda: cache_dir)
+    monkeypatch.setattr(audio_service, "_ydl_extract_info", restricted)
+    monkeypatch.setattr(audio_service, "_effective_ytdlp_proxy_sync", lambda: "")
+    monkeypatch.setattr(audio_service, "_stream_access_cache", audio_service._TTLLRUCache(8, 60))
+    with TestClient(create_app(db_path=tmp_path / "api.db")) as client:
+        for path in (
+            "/api/stream?track_id=riNM2-vEPGU",
+            "/api/stream?track_id=riNM2-vEPGU&compat=mp3",
+            "/api/stream/riNM2-vEPGU",
+            "/api/download?track_id=riNM2-vEPGU",
+        ):
+            response = client.get(path)
+            assert response.status_code == 403
+            assert response.headers["x-track-restriction"] == "age"
+            assert response.headers["cache-control"] == "no-store"
+            assert "подтверждения возраста" in response.json()["detail"]
+    assert len(calls) == 1
+    assert not list(cache_dir.iterdir())
 
 
 def test_stream_endpoint_maps_errors_and_unsatisfiable_range(
@@ -583,6 +615,12 @@ def test_search_history_user_scoped_and_deletion(tmp_path, monkeypatch):
         first = client.get("/api/search-history", params={"user_id": 42})
         assert first.status_code == 200
         assert [item["query"] for item in first.json()] == ["beta", "alpha"]
+
+        for query in ("a", "b", "c", "d", "e"):
+            client.get("/api/search", params={"q": query, "user_id": 7})
+        for params in ({"user_id": 7}, {"user_id": 7, "limit": 10}):
+            recent = client.get("/api/search-history", params=params)
+            assert [item["query"] for item in recent.json()] == ["e", "d", "c", "b"]
 
         # History is strictly per user.
         second = client.get("/api/search-history", params={"user_id": 99})
@@ -953,7 +991,94 @@ def test_wave_mood_endpoint_uses_service(tmp_path, monkeypatch):
         assert broken.status_code == 502
 
 
-def test_wave_personalized_uses_favorites_and_fallback(tmp_path, monkeypatch):
+def test_listening_progress_is_verified_bounded_and_counted_once(tmp_path, monkeypatch):
+    profiles = []
+
+    async def personal(favorites, limit):
+        profiles.append(favorites)
+        return []
+
+    monkeypatch.setattr(api_module, "get_wave_personalized", personal)
+    monkeypatch.setattr(api_module, "get_bot_token", lambda: AUTH_BOT_TOKEN)
+    monkeypatch.setattr(api_module, "get_auth_mode", lambda: "auto")
+    headers = {"Authorization": f"tma {_signed_init_data(7)}"}
+    play = {
+        "user_id": 88, "track_id": "real-track", "title": "Late",
+        "artist": "Artist", "duration": 200, "listened": 100,
+        "play_id": "session-01", "from_search": True,
+    }
+    with TestClient(create_app(db_path=tmp_path / "listens.db")) as client:
+        def send(**changes):
+            return client.post("/api/listening", headers=headers, json={**play, **changes})
+
+        def profile(user):
+            response = client.get(
+                "/api/wave/personalized?user_id=88",
+                headers={"Authorization": f"tma {_signed_init_data(user)}"},
+            )
+            assert response.status_code == 200 and response.json() == []
+            return profiles[-1]
+
+        assert client.post("/api/listening", json=play).status_code == 401
+        assert send(listened=201).status_code == 422
+        assert send(listened=-1).status_code == 422
+        assert send(duration=0).status_code == 422
+        assert send(track_id="https://invalid.example/watch").status_code == 422
+        assert send(listened=30).status_code == 204
+        assert profile(7) == []
+        assert send().status_code == 204
+        assert profile(7)[0]["taste_score"] == 1 + 3
+        assert send(listened=180).status_code == 204
+        assert send().status_code == 204
+        assert profile(7)[0]["taste_score"] == 4 + 3
+        assert send(play_id="session-02", listened=200, from_search=False).status_code == 204
+        assert profile(7)[0]["taste_score"] == 4 + 3 + 8
+        assert profile(88) == []
+
+
+def test_wave_learns_from_listens_and_skips_without_likes(tmp_path, monkeypatch):
+    from backend import audio_service
+
+    seeds = []
+
+    def watch(seed, limit):
+        seeds.append(seed)
+        return [
+            {"track_id": tid, "title": title, "artist": artist, "duration": 210}
+            for tid, title, artist in (
+                ("skipped", "Bad Song", "Avoid"),
+                ("reupload", "Bad Song (Official Audio)", "Avoid"),
+                ("related", "Bright", "Enjoy"),
+                ("unknown", "Fresh", "Another"),
+                ("disliked", "Shadow", "Avoid"),
+            )
+        ], None
+
+    async def radio(artists, limit, timeout):
+        assert artists == ["Enjoy"]
+        return []
+
+    monkeypatch.setattr(audio_service, "_fetch_ytmusic_watch_radio_sync", watch)
+    monkeypatch.setattr(audio_service, "_fetch_deezer_artist_radio_tracks", radio)
+    with TestClient(create_app(db_path=tmp_path / "listen.db")) as client:
+        for tid, title, artist, skipped in (
+            ("played", "Sun", "Enjoy", False),
+            ("skipped", "Bad Song", "Avoid", True),
+            ("skipped-2", "Another Song", "Avoid", True),
+        ):
+            response = client.post("/api/listening", json={
+                "user_id": 42, "play_id": f"play-{tid}", "track_id": tid,
+                "title": title, "artist": artist, "duration": 200,
+                "listened": 6 if skipped else 190, "skipped": skipped,
+            })
+            assert response.status_code == 204
+        wave = client.get("/api/wave/personalized?user_id=42&limit=2")
+        assert [t["track_id"] for t in wave.json()] == ["related", "unknown"]
+        assert seeds == ["played"]
+        assert client.get("/api/wave/personalized?user_id=43").json() == []
+
+
+def test_wave_personalized_uses_favorites_without_chart_fallback(tmp_path, monkeypatch):
     app = create_app(db_path=tmp_path / "api.db")
     calls: dict = {}
 
@@ -961,8 +1086,6 @@ def test_wave_personalized_uses_favorites_and_fallback(tmp_path, monkeypatch):
         calls["favorites"] = [track.get("track_id") for track in favorites]
         calls["limit"] = limit
         if not favorites:
-            # No taste profile: the empty result triggers the API-level
-            # graceful fallback to the trending chart.
             return []
         # Echo back the favorites: enough to answer deterministically.
         return [
@@ -977,16 +1100,7 @@ def test_wave_personalized_uses_favorites_and_fallback(tmp_path, monkeypatch):
         ]
 
     async def fake_trending(limit: int):
-        return [
-            {
-                "track_id": f"chart-{index}",
-                "title": f"Chart {index}",
-                "artist": "Chart",
-                "duration": 180,
-                "thumbnail": "",
-            }
-            for index in range(limit)
-        ]
+        return [{"track_id": "unrelated-chart"}]
 
     monkeypatch.setattr(api_module, "get_trending_tracks", fake_trending)
     monkeypatch.setattr(api_module, "get_wave_personalized", fake_personalized)
@@ -1006,14 +1120,11 @@ def test_wave_personalized_uses_favorites_and_fallback(tmp_path, monkeypatch):
             track["track_id"] in favorite_tracks for track in ok.json()
         )
 
-        # The service returned nothing for this user (no favorites): the
-        # graceful trending-chart fallback keeps the wave playable.
         other_user = client.get(
             "/api/wave/personalized", params={"limit": 5, "user_id": 43}
         )
         assert other_user.status_code == 200, other_user.text
-        assert other_user.json()[0]["track_id"] == "chart-0"
-        assert len(other_user.json()) == 5
+        assert other_user.json() == []
 
     # The database file exists.
     assert (tmp_path / "api.db").is_file()
@@ -1028,16 +1139,7 @@ def test_wave_personalized_soft_user_id_never_422(tmp_path, monkeypatch):
         return []
 
     async def fake_trending(limit: int):
-        return [
-            {
-                "track_id": f"chart-{index}",
-                "title": f"Chart {index}",
-                "artist": "Chart",
-                "duration": 180,
-                "thumbnail": "",
-            }
-            for index in range(limit)
-        ]
+        return [{"track_id": "unrelated-chart"}]
 
     monkeypatch.setattr(api_module, "get_trending_tracks", fake_trending)
     monkeypatch.setattr(api_module, "get_wave_personalized", fake_personalized)
@@ -1059,7 +1161,7 @@ def test_wave_personalized_soft_user_id_never_422(tmp_path, monkeypatch):
                 params["user_id"] = raw
             response = client.get("/api/wave/personalized", params=params)
             assert response.status_code == 200, (raw, response.text)
-            assert len(response.json()) == 4
+            assert response.json() == []
 
         assert len(seen) == len(variants)
         assert all(favorites == [] for favorites in seen)
@@ -1082,16 +1184,7 @@ def test_wave_personalized_strict_mode_skips_unsigned(tmp_path, monkeypatch):
         return []
 
     async def fake_trending(limit: int):
-        return [
-            {
-                "track_id": f"chart-{index}",
-                "title": f"Chart {index}",
-                "artist": "Chart",
-                "duration": 180,
-                "thumbnail": "",
-            }
-            for index in range(limit)
-        ]
+        return [{"track_id": "unrelated-chart"}]
 
     monkeypatch.setattr(api_module, "get_bot_token", lambda: AUTH_BOT_TOKEN)
     monkeypatch.setattr(api_module, "get_auth_mode", lambda: "auto")
@@ -1102,12 +1195,12 @@ def test_wave_personalized_strict_mode_skips_unsigned(tmp_path, monkeypatch):
         # Strict initData mode: an unsigned request (even claiming a
         # foreign user_id) is not rejected with 401/422 — the side effect
         # (building a taste profile from someone else's favourites) is
-        # simply skipped and the chart covers the answer.
+        # simply skipped.
         anon = client.get(
             "/api/wave/personalized", params={"limit": 5, "user_id": 999}
         )
         assert anon.status_code == 200
-        assert len(anon.json()) == 5
+        assert anon.json() == []
         assert profile_calls[-1] == []
 
         signed = client.get(
@@ -1264,8 +1357,8 @@ def test_wave_favorite_parser_and_title_dedupe():
     assert [t["track_id"] for t in collector.tracks] == ["fresh-1"]
 
 
-def test_personal_wave_refills_from_detected_vibe(monkeypatch):
-    """Watch-playlist tracks extract singular 'thumbnail' lists and top up via mood wave."""
+def test_personal_wave_returns_short_radio_without_mood_refill(monkeypatch):
+    """Keep available radio tracks and their artwork when the pool runs out."""
     from backend import audio_service
 
     def fake_ytm_call(method_name, *args, **kwargs):
@@ -1324,7 +1417,7 @@ def test_personal_wave_refills_from_detected_vibe(monkeypatch):
     by_id = {t["track_id"]: t for t in tracks}
     assert "radio-1" in by_id
     assert by_id["radio-1"]["thumbnail"] == "https://lh3.googleusercontent.com/xyz=w1200-h1200-l90-rj"
-    assert len(tracks) == 2
+    assert len(tracks) == 1
 
 
 def test_personal_wave_style_queries_follow_likes(monkeypatch):
@@ -1459,46 +1552,15 @@ def test_personal_wave_reupload_same_title_filtered(monkeypatch):
     assert "brand-new-1" in ids
 
 
-def test_personal_wave_empty_favorites_uses_trending_mix(monkeypatch):
-    """No likes -> trending + mood top-up; search history queries seed watch radio."""
+def test_personal_wave_without_seeds_avoids_charts_and_random_moods(monkeypatch):
     from backend import audio_service
 
-    trending_calls: list[int] = []
-    mood_calls: list[str] = []
+    async def unexpected_source(*args, **kwargs):
+        pytest.fail("A personal wave may not use charts or random mood playlists")
 
-    async def fake_trending(limit=20):
-        trending_calls.append(limit)
-        return [
-            {
-                "track_id": f"trend-{i}",
-                "title": f"Trend {i}",
-                "artist": f"Trend Artist {i}",
-                "duration": 180,
-                "thumbnail": "",
-            }
-            for i in range(5)
-        ]
-
-    async def fake_mood(vibe, limit=15):
-        mood_calls.append(vibe)
-        return [
-            {
-                "track_id": f"mood-{vibe}-{i}",
-                "title": f"Mood {vibe} {i}",
-                "artist": f"Mood Artist {vibe} {i}",
-                "duration": 180,
-                "thumbnail": "",
-            }
-            for i in range(4)
-        ]
-
-    monkeypatch.setattr(audio_service, "get_trending_tracks", fake_trending)
-    monkeypatch.setattr(audio_service, "get_wave_by_mood", fake_mood)
-
-    tracks = asyncio.run(audio_service.get_wave_personalized([], limit=15))
-    assert len(tracks) == 15
-    assert trending_calls
-    assert mood_calls
+    monkeypatch.setattr(audio_service, "get_trending_tracks", unexpected_source)
+    monkeypatch.setattr(audio_service, "get_wave_by_mood", unexpected_source)
+    assert asyncio.run(audio_service.get_wave_personalized([], limit=15)) == []
 
     # Search history items (no track_id) resolve via search_tracks and seed radio.
     search_queries: list[str] = []

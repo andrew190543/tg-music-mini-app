@@ -30,6 +30,7 @@ from config import get_auth_mode, get_bot_token, load_settings
 from .audio_service import (
     AudioServiceError,
     PreparedAudio,
+    YouTubeAccessError,
     audio_media_type_for,
     close_stream_client,
     fetch_thumbnail_bytes,
@@ -46,6 +47,7 @@ from .audio_service import (
 )
 from .db import MAX_SEARCH_HISTORY, Database
 from .frontend import FRONTEND_DIR, FrontendFiles
+from .listening import build_taste_profile
 from .telegram_auth import validate_init_data
 
 APP_VERSION = "0.1.0"
@@ -81,6 +83,18 @@ class FavoriteCreate(BaseModel):
     duration: int = Field(default=0, ge=0)
     thumbnail: str = Field(default="", max_length=2000)
     url: str = Field(default="", max_length=2000)
+
+
+class ListeningProgress(BaseModel):
+    user_id: int | None = Field(default=None, gt=0, le=2**63 - 1)
+    play_id: str = Field(min_length=8, max_length=64, pattern=r"^[a-zA-Z0-9_-]+$")
+    track_id: str = Field(min_length=1, max_length=128, pattern=r"^[a-zA-Z0-9_:-]+$")
+    title: str = Field(min_length=1, max_length=300)
+    artist: str = Field(default="", max_length=300)
+    duration: int = Field(gt=0, le=86400)
+    listened: int = Field(gt=0, le=86400)
+    skipped: bool = False
+    from_search: bool = False
 
 
 class PlaylistCreate(BaseModel):
@@ -194,6 +208,7 @@ class _SlidingWindowLimiter:
 
 _search_limiter = _SlidingWindowLimiter(max_requests=30, window_seconds=60.0)
 _wave_limiter = _SlidingWindowLimiter(max_requests=20, window_seconds=60.0)
+_listening_limiter = _SlidingWindowLimiter(max_requests=120)
 _stream_limiter = _SlidingWindowLimiter(max_requests=60, window_seconds=60.0)
 _download_limiter = _SlidingWindowLimiter(max_requests=40, window_seconds=60.0)
 _bulk_download_limiter = _SlidingWindowLimiter(max_requests=6, window_seconds=60.0)
@@ -253,24 +268,22 @@ async def _call_wave_service(
 async def _load_user_taste_context(
     database: Database, user_id: int | None
 ) -> list[dict[str, Any]]:
-    """Load user favorites, falling back to playlist tracks or search history."""
+    """Use raw searches only for a listener with no library or play history."""
     if user_id is None:
         return []
-    favorites = await database.list_favorites(user_id)
-    if not favorites:
-        playlists = await database.list_playlists(user_id)
-        for pl in playlists[:3]:
-            pl_tracks = await database.list_playlist_tracks(user_id, pl["id"])
-            if pl_tracks:
-                favorites.extend(pl_tracks[:5])
-    if not favorites:
-        history = await database.list_search_history(user_id, limit=6)
-        favorites = [
-            {"title": item["query"], "artist": ""}
-            for item in history
-            if item.get("query")
-        ]
-    return favorites
+    profile = build_taste_profile(
+        await database.list_favorites(user_id),
+        await database.playlist_seeds(user_id),
+        await database.recent_plays(user_id),
+    )
+    if profile:
+        return profile
+    history = await database.list_search_history(user_id)
+    return [
+        {"title": item["query"], "artist": ""}
+        for item in history
+        if item.get("query")
+    ]
 
 
 def _sanitize_filename_part(value: str) -> str:
@@ -482,6 +495,15 @@ async def _resolve_cached_audio_file(
         audio_path = await download_task
     except HTTPException:
         raise
+    except YouTubeAccessError as exc:
+        raise HTTPException(
+            status_code=403,
+            detail=str(exc),
+            headers={
+                "X-Track-Restriction": "age" if exc.age_restricted else "login",
+                "Cache-Control": "no-store",
+            },
+        ) from exc
     except AudioServiceError as exc:
         if is_audio_service_shutting_down():
             raise HTTPException(
@@ -828,6 +850,15 @@ def create_app(
 
     # ------------------------------------------------------------ my wave
 
+    @app.post("/api/listening", tags=["wave"], status_code=204)
+    async def record_listening(payload: ListeningProgress, request: Request) -> None:
+        _listening_limiter.check(request)
+        user_id = _resolve_user_id(request, payload.user_id)
+        if payload.listened > payload.duration:
+            raise HTTPException(status_code=422, detail="Invalid listening duration")
+        if payload.skipped or payload.listened * 2 >= payload.duration:
+            await request.app.state.db.record_play(user_id, payload.model_dump())
+
     @app.get("/api/wave/mood", tags=["wave"])
     async def wave_mood(
         request: Request,
@@ -885,8 +916,6 @@ def create_app(
             logger.warning("Personalized wave failed: %s", exc)
             tracks = []
 
-        if not tracks:
-            tracks = await get_trending_tracks(limit=limit)
         if exclude_set:
             tracks = [
                 t for t in tracks if str(t.get("track_id") or "") not in exclude_set
@@ -1322,7 +1351,8 @@ def create_app(
     async def get_search_history(
         request: Request,
         user_id: Annotated[int | None, Query(gt=0)] = None,
-        limit: Annotated[int, Query(ge=1, le=MAX_SEARCH_HISTORY)] = 10,
+        # Older Mini Apps request 10. The database caps the response at four.
+        limit: Annotated[int, Query(ge=1, le=10)] = MAX_SEARCH_HISTORY,
     ) -> list[dict[str, Any]]:
         database: Database = request.app.state.db
         resolved_user_id = _resolve_user_id(request, user_id)

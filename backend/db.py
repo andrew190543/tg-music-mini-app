@@ -1,4 +1,4 @@
-"""Async SQLite repository for user favorites, search history and playlists."""
+"""Async SQLite repository for the music library, searches and listening history."""
 
 from __future__ import annotations
 
@@ -9,7 +9,8 @@ from typing import Any
 
 import aiosqlite
 
-MAX_SEARCH_HISTORY = 10
+MAX_SEARCH_HISTORY = 4
+MAX_RECENT_PLAYS = 300
 MAX_PLAYLIST_TITLE = 60
 
 SCHEMA = """
@@ -64,6 +65,23 @@ CREATE TABLE IF NOT EXISTS playlist_tracks (
 
 CREATE INDEX IF NOT EXISTS idx_playlist_tracks_order
     ON playlist_tracks (playlist_id, position ASC);
+
+CREATE TABLE IF NOT EXISTS listening_history (
+    id INTEGER PRIMARY KEY,
+    user_id INTEGER NOT NULL,
+    play_id TEXT NOT NULL,
+    track_id TEXT NOT NULL,
+    title TEXT NOT NULL,
+    artist TEXT NOT NULL,
+    duration INTEGER NOT NULL,
+    listened INTEGER NOT NULL,
+    skipped INTEGER NOT NULL,
+    from_search INTEGER NOT NULL,
+    UNIQUE (user_id, play_id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_recent_plays
+    ON listening_history (user_id, id DESC);
 """
 
 
@@ -109,6 +127,19 @@ class Database:
             await self._conn.execute("PRAGMA journal_mode=WAL;")
             await self._conn.execute("PRAGMA foreign_keys=ON;")
             await self._conn.executescript(SCHEMA)
+            # Trim histories saved with the previous limit, including inactive users.
+            await self._conn.execute(
+                """
+                DELETE FROM search_history WHERE rowid IN (
+                    SELECT rowid FROM (
+                        SELECT rowid, ROW_NUMBER() OVER (
+                            PARTITION BY user_id ORDER BY searched_at DESC, rowid DESC
+                        ) AS position FROM search_history
+                    ) WHERE position > ?
+                );
+                """,
+                (MAX_SEARCH_HISTORY,),
+            )
             await self._conn.commit()
 
     async def close(self) -> None:
@@ -192,18 +223,70 @@ class Database:
             await cursor.close()
             return [dict(row) for row in rows]
 
+    async def record_play(self, user_id: int, play: dict[str, Any]) -> None:
+        """One row per playback, even if progress reports arrive out of order."""
+        async with self._lock:
+            await self.connection.execute(
+                """
+                INSERT INTO listening_history
+                    (user_id, play_id, track_id, title, artist, duration,
+                     listened, skipped, from_search)
+                VALUES (:user_id, :play_id, :track_id, :title, :artist, :duration,
+                        :listened, :skipped, :from_search)
+                ON CONFLICT(user_id, play_id) DO UPDATE SET
+                    listened = excluded.listened,
+                    duration = excluded.duration,
+                    skipped = excluded.skipped
+                WHERE excluded.track_id = listening_history.track_id
+                  AND excluded.listened > listening_history.listened;
+                """,
+                {**play, "user_id": user_id},
+            )
+            await self.connection.execute(
+                """
+                DELETE FROM listening_history
+                WHERE user_id = ? AND id <= (
+                    SELECT id FROM listening_history
+                    WHERE user_id = ? ORDER BY id DESC LIMIT 1 OFFSET ?
+                );
+                """,
+                (user_id, user_id, MAX_RECENT_PLAYS),
+            )
+            await self.connection.commit()
+
+    async def recent_plays(self, user_id: int) -> list[dict[str, Any]]:
+        async with self.connection.execute(
+            """
+            SELECT track_id, title, artist, duration, listened, skipped, from_search
+            FROM listening_history WHERE user_id = ? ORDER BY id DESC LIMIT ?;
+            """,
+            (user_id, MAX_RECENT_PLAYS),
+        ) as cursor:
+            return [dict(row) for row in await cursor.fetchall()]
+
+    async def playlist_seeds(self, user_id: int) -> list[dict[str, Any]]:
+        """Read a user's recent playlist additions without one query per playlist."""
+        async with self.connection.execute(
+            """
+            SELECT t.track_id, t.title, t.artist, t.duration
+            FROM playlist_tracks AS t JOIN playlists AS p ON p.id = t.playlist_id
+            WHERE p.user_id = ? ORDER BY t.added_at DESC, t.rowid DESC LIMIT ?;
+            """,
+            (user_id, MAX_RECENT_PLAYS),
+        ) as cursor:
+            return [dict(row) for row in await cursor.fetchall()]
+
     async def add_search_history(self, user_id: int, query: str) -> None:
         cleaned = _normalize_query(query)
         if not cleaned:
             return
 
         async with self._lock:
+            # Refresh rowid too, so repeats within the same second sort first.
             await self.connection.execute(
                 """
-                INSERT INTO search_history (user_id, query, searched_at)
-                VALUES (?, ?, CURRENT_TIMESTAMP)
-                ON CONFLICT(user_id, query) DO UPDATE SET
-                    searched_at = CURRENT_TIMESTAMP;
+                INSERT OR REPLACE INTO search_history (user_id, query)
+                VALUES (?, ?);
                 """,
                 (int(user_id), cleaned),
             )

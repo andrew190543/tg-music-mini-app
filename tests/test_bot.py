@@ -262,7 +262,7 @@ async def test_refresh_known_menu_buttons_updates_default_and_chat_scopes():
 
 @pytest.mark.asyncio
 async def test_frontend_edit_updates_both_player_buttons(tmp_path, monkeypatch):
-    for name in ("index.html", "style.css", "app.js"):
+    for name in ("index.html", "style.css", "listening.js", "app.js"):
         (tmp_path / name).write_text(name, encoding="utf-8")
     monkeypatch.setattr("bot.handlers.load_frontend", lambda: load_frontend(tmp_path))
     bot = FakeBot()

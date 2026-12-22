@@ -15,6 +15,7 @@
   <link rel="stylesheet" href="./style.css">
   <script src="https://telegram.org/js/telegram-web-app.js"></script>
   <script src="https://unpkg.com/lucide@0.468.0/dist/umd/lucide.min.js" defer></script>
+  <script src="./listening.js" defer></script>
   <script src="./app.js" defer></script>
 </head>
 <body>
@@ -204,8 +205,8 @@
 
                 <div class="wave-mode-block" id="wave-mode-personal" hidden>
                   <p class="wave-note">
-                    Подберём любимых исполнителей и похожую музыку по избранному и плейлистам.
-                    Если коллекция пуста, начнём с популярных треков.
+                    Волна учитывает, что вы дослушиваете, включаете снова и пропускаете.
+                    Избранное и плейлисты тоже помогают подобрать музыку.
                   </p>
                   <button
                     class="button wave-start"

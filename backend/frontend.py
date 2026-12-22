@@ -12,12 +12,12 @@ from starlette.types import Scope
 from config import BASE_DIR
 
 FRONTEND_DIR = BASE_DIR / "frontend"
-ASSETS = ("style.css", "app.js")
+ASSETS = ("style.css", "listening.js", "app.js")
 
 
 @lru_cache(maxsize=4)
 def _read_frontend(directory: Path, _file_stats: tuple) -> tuple[str, str]:
-    """Read the three files once per edit, not once per chat menu refresh."""
+    """Read frontend files once per edit across chat menu refreshes."""
     index = (directory / "index.html").read_bytes()
     digest = hashlib.sha256()
     digest.update(index)
