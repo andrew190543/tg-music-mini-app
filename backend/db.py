@@ -9,8 +9,11 @@ from typing import Any
 
 import aiosqlite
 
+from .listening import is_completed, is_early_skip
+
 MAX_SEARCH_HISTORY = 4
 MAX_RECENT_PLAYS = 300
+MAX_WAVE_RECOMMENDATIONS = 1000
 MAX_PLAYLIST_TITLE = 60
 
 SCHEMA = """
@@ -82,6 +85,21 @@ CREATE TABLE IF NOT EXISTS listening_history (
 
 CREATE INDEX IF NOT EXISTS idx_recent_plays
     ON listening_history (user_id, id DESC);
+
+CREATE TABLE IF NOT EXISTS wave_recommendations (
+    id INTEGER PRIMARY KEY,
+    user_id INTEGER NOT NULL,
+    wave_id TEXT NOT NULL,
+    track_id TEXT NOT NULL,
+    variant TEXT NOT NULL CHECK (variant IN ('favorites', 'personal')),
+    play_id TEXT,
+    early_skip INTEGER NOT NULL DEFAULT 0,
+    completed INTEGER NOT NULL DEFAULT 0,
+    saved INTEGER NOT NULL DEFAULT 0,
+    UNIQUE (user_id, wave_id, track_id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_wave_recent ON wave_recommendations (user_id, id DESC);
 """
 
 
@@ -190,6 +208,8 @@ class Database:
                 """,
                 (int(user_id), track_id, title, artist, duration, thumbnail, url),
             )
+            if not existed:
+                await self._mark_wave_save(user_id, track)
             await self.connection.commit()
             return not existed
 
@@ -223,9 +243,73 @@ class Database:
             await cursor.close()
             return [dict(row) for row in rows]
 
+    async def wave_variant(self, user_id: int, wave_id: str) -> str | None:
+        async with self.connection.execute(
+            "SELECT variant FROM wave_recommendations WHERE user_id = ? AND wave_id = ? LIMIT 1",
+            (user_id, wave_id),
+        ) as cursor:
+            row = await cursor.fetchone()
+            return row[0] if row else None
+
+    async def register_wave(
+        self, user_id: int, wave_id: str, variant: str, tracks: list[dict[str, Any]]
+    ) -> None:
+        """Bound the experiment separately so loading pages cannot evict play history."""
+        async with self._lock:
+            await self.connection.executemany(
+                """
+                INSERT INTO wave_recommendations (user_id, wave_id, track_id, variant)
+                VALUES (?, ?, ?, ?) ON CONFLICT(user_id, wave_id, track_id) DO NOTHING;
+                """,
+                [(user_id, wave_id, track["track_id"], variant) for track in tracks],
+            )
+            await self.connection.execute(
+                """
+                DELETE FROM wave_recommendations WHERE user_id = ? AND id <= (
+                    SELECT id FROM wave_recommendations WHERE user_id = ?
+                    ORDER BY id DESC LIMIT 1 OFFSET ?
+                );
+                """,
+                (user_id, user_id, MAX_WAVE_RECOMMENDATIONS),
+            )
+            await self.connection.commit()
+
+    async def _mark_wave_save(self, user_id: int, track: dict[str, Any]) -> None:
+        if track.get("wave_id"):
+            await self.connection.execute(
+                """UPDATE wave_recommendations SET saved = 1
+                   WHERE user_id = ? AND wave_id = ? AND track_id = ?""",
+                (user_id, track["wave_id"], track["track_id"]),
+            )
+
     async def record_play(self, user_id: int, play: dict[str, Any]) -> None:
         """One row per playback, even if progress reports arrive out of order."""
+        meaningful = play["skipped"] or play["listened"] * 2 >= play["duration"]
+        wave_id = play.get("wave_id")
+        if not meaningful and not wave_id:
+            return
         async with self._lock:
+            if wave_id:
+                # Attribute only the first actual playback of each recommendation.
+                await self.connection.execute(
+                    """
+                    UPDATE wave_recommendations
+                    SET play_id = :play_id,
+                        early_skip = MAX(early_skip, :early_skip),
+                        completed = MAX(completed, :completed)
+                    WHERE user_id = :user_id AND wave_id = :wave_id AND track_id = :track_id
+                      AND (play_id IS NULL OR play_id = :play_id);
+                    """,
+                    {
+                        **play,
+                        "user_id": user_id,
+                        "early_skip": is_early_skip(play),
+                        "completed": is_completed(play),
+                    },
+                )
+                if not meaningful:
+                    await self.connection.commit()
+                    return
             await self.connection.execute(
                 """
                 INSERT INTO listening_history
@@ -518,6 +602,7 @@ class Database:
                     url,
                 ),
             )
+            await self._mark_wave_save(user_id, track)
             await self.connection.commit()
             return True
 

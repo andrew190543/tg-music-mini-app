@@ -8,6 +8,7 @@ import contextlib
 import inspect
 import logging
 import re
+import secrets
 import tempfile
 import time
 import uuid
@@ -22,10 +23,10 @@ from aiogram.types import BufferedInputFile, FSInputFile
 from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse, RedirectResponse, Response
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, StringConstraints
 from starlette.background import BackgroundTask
 
-from config import get_auth_mode, get_bot_token, load_settings
+from config import get_auth_mode, get_bot_token, load_settings, wave_comparison_enabled
 
 from .audio_service import (
     AudioServiceError,
@@ -73,6 +74,9 @@ ALLOWED_THUMB_SUFFIXES = (
 )
 
 
+WaveId = Annotated[str, StringConstraints(pattern=r"^[a-f0-9]{32}$")]
+
+
 class FavoriteCreate(BaseModel):
     """Payload for adding a track to favorites."""
 
@@ -83,6 +87,7 @@ class FavoriteCreate(BaseModel):
     duration: int = Field(default=0, ge=0)
     thumbnail: str = Field(default="", max_length=2000)
     url: str = Field(default="", max_length=2000)
+    wave_id: WaveId | None = None
 
 
 class ListeningProgress(BaseModel):
@@ -95,6 +100,7 @@ class ListeningProgress(BaseModel):
     listened: int = Field(gt=0, le=86400)
     skipped: bool = False
     from_search: bool = False
+    wave_id: WaveId | None = None
 
 
 class PlaylistCreate(BaseModel):
@@ -129,10 +135,15 @@ def _init_data_from_request(request: Request) -> str:
     return ""
 
 
+def _telegram_auth_token() -> str:
+    token = get_bot_token()
+    return token if token and get_auth_mode() != "off" else ""
+
+
 def _resolve_user_id(request: Request, fallback_user_id: int | None) -> int:
     """Resolve the Telegram user id shared by the favorites endpoints."""
-    bot_token = get_bot_token()
-    if bot_token and get_auth_mode() != "off":
+    bot_token = _telegram_auth_token()
+    if bot_token:
         init_data = _init_data_from_request(request)
         if not init_data:
             raise HTTPException(
@@ -157,8 +168,8 @@ def _resolve_optional_user_id(
     request: Request, fallback_user_id: int | None
 ) -> int | None:
     """Resolve the user id without rejecting unverified requests."""
-    bot_token = get_bot_token()
-    if bot_token and get_auth_mode() != "off":
+    bot_token = _telegram_auth_token()
+    if bot_token:
         init_data = _init_data_from_request(request)
         if not init_data:
             return None
@@ -266,24 +277,35 @@ async def _call_wave_service(
 
 
 async def _load_user_taste_context(
-    database: Database, user_id: int | None
-) -> list[dict[str, Any]]:
-    """Use raw searches only for a listener with no library or play history."""
+    database: Database,
+    user_id: int | None,
+    *,
+    compare: bool = False,
+    wave_id: str | None = None,
+) -> tuple[list[dict[str, Any]], str | None]:
+    """Choose one profile per launch, keeping the same variant on later pages."""
     if user_id is None:
-        return []
+        return [], None
+    favorites = await database.list_favorites(user_id)
+    playlists = await database.playlist_seeds(user_id)
+    plays = await database.recent_plays(user_id)
+    variant = None
+    if compare:
+        if wave_id:
+            variant = await database.wave_variant(user_id, wave_id)
+        elif favorites and plays:
+            variant = secrets.choice(("favorites", "personal"))
     profile = build_taste_profile(
-        await database.list_favorites(user_id),
-        await database.playlist_seeds(user_id),
-        await database.recent_plays(user_id),
+        favorites, playlists, plays, favorites_only=variant == "favorites"
     )
     if profile:
-        return profile
+        return profile, variant
     history = await database.list_search_history(user_id)
     return [
         {"title": item["query"], "artist": ""}
         for item in history
         if item.get("query")
-    ]
+    ], None
 
 
 def _sanitize_filename_part(value: str) -> str:
@@ -429,6 +451,7 @@ def _favorite_track(payload: FavoriteCreate) -> dict[str, Any]:
         "duration": payload.duration,
         "thumbnail": payload.thumbnail.strip(),
         "url": url,
+        **({"wave_id": payload.wave_id} if payload.wave_id else {}),
     }
 
 
@@ -800,11 +823,18 @@ def create_app(
         limit: Annotated[int, Query(ge=1, le=50)] = 20,
         offset: Annotated[int | None, Query(ge=0)] = None,
         paginated: Annotated[bool, Query()] = False,
+        rotation: Annotated[int | None, Query(ge=0, le=2**32 - 1)] = None,
+        recent: Annotated[str | None, Query(max_length=2000)] = None,
     ) -> Any:
-        if offset is None and not paginated:
+        if offset is None and not paginated and rotation is None:
             return await get_trending_tracks(limit=limit)
 
         resolved_offset = 0 if offset is None else offset
+        if rotation is not None:
+            return await get_trending_page(
+                offset=resolved_offset, limit=limit, rotation=rotation,
+                recent=_parse_exclude_ids(recent)[-80:],
+            )
         if (
             get_trending_page is _ORIGINAL_GET_TRENDING_PAGE
             and get_trending_tracks is not _ORIGINAL_GET_TRENDING_TRACKS
@@ -856,8 +886,7 @@ def create_app(
         user_id = _resolve_user_id(request, payload.user_id)
         if payload.listened > payload.duration:
             raise HTTPException(status_code=422, detail="Invalid listening duration")
-        if payload.skipped or payload.listened * 2 >= payload.duration:
-            await request.app.state.db.record_play(user_id, payload.model_dump())
+        await request.app.state.db.record_play(user_id, payload.model_dump())
 
     @app.get("/api/wave/mood", tags=["wave"])
     async def wave_mood(
@@ -896,14 +925,19 @@ def create_app(
         limit: Annotated[int, Query(ge=1, le=50)] = 15,
         user_id: Annotated[str | None, Query(max_length=32)] = None,
         exclude: Annotated[str | None, Query(max_length=4000)] = None,
+        wave_id: WaveId | None = None,
     ) -> list[dict[str, Any]]:
         _wave_limiter.check(request)
         database: Database = request.app.state.db
         fallback_user_id = _soft_user_id(user_id)
         resolved_user_id = _resolve_optional_user_id(request, fallback_user_id)
-        favorites = await _load_user_taste_context(database, resolved_user_id)
         exclude_ids = _parse_exclude_ids(exclude)
         exclude_set = set(exclude_ids)
+        favorites, variant = await _load_user_taste_context(
+            database, resolved_user_id,
+            compare=wave_comparison_enabled() and (not exclude_ids or wave_id is not None),
+            wave_id=wave_id,
+        )
 
         try:
             tracks = await _call_wave_service(
@@ -920,6 +954,10 @@ def create_app(
             tracks = [
                 t for t in tracks if str(t.get("track_id") or "") not in exclude_set
             ]
+        if variant and resolved_user_id and tracks:
+            wave_id = wave_id or uuid.uuid4().hex
+            await database.register_wave(resolved_user_id, wave_id, variant, tracks)
+            return [{**track, "wave_id": wave_id} for track in tracks]
         return tracks
 
     # --------------------------------------------------------------- streaming & downloads
@@ -1500,6 +1538,10 @@ def create_app(
             headers={"Cache-Control": "public, max-age=86400"},
         )
 
+    @app.get("/robots.txt", include_in_schema=False)
+    async def robots() -> Response:
+        return Response("User-agent: *\nDisallow: /\n", media_type="text/plain")
+
     @app.get("/", include_in_schema=False)
     async def root() -> RedirectResponse:
         return RedirectResponse(url="/app/", status_code=302)
@@ -1510,7 +1552,7 @@ def create_app(
 
     app.mount(
         "/app",
-        FrontendFiles(directory=resolved_frontend, html=True),
+        FrontendFiles(resolved_frontend, auth_required=lambda: bool(_telegram_auth_token())),
         name="frontend",
     )
 

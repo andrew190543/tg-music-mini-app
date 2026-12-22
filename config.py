@@ -69,6 +69,10 @@ def get_auth_mode() -> str:
     return raw if raw in {"auto", "off"} else "auto"
 
 
+def wave_comparison_enabled() -> bool:
+    return _reread_env_value("WAVE_COMPARE").strip() == "1"
+
+
 def get_proxy_url() -> str:
     """Return explicit proxy URL from ``YTDLP_PROXY`` or ``PROXY_URL``."""
     for key in ("YTDLP_PROXY", "PROXY_URL", "HTTPS_PROXY", "HTTP_PROXY"):

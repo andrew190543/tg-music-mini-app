@@ -150,7 +150,7 @@
             </span>
           </div>
 
-          <div class="wave-stage" data-vibe="calm">
+          <div class="wave-stage" data-vibe="personal">
             <button type="button" class="wave-summary" id="wave-summary" aria-expanded="true" aria-controls="wave-options" hidden>
               <i data-lucide="audio-waveform" aria-hidden="true"></i>
               <strong id="wave-current"></strong>
@@ -174,24 +174,24 @@
                     type="button"
                     role="tab"
                     aria-selected="true"
-                    data-wave-mode="mood"
+                    data-wave-mode="personal"
                   >
-                    <i data-lucide="sparkles" aria-hidden="true"></i>
-                    <span>По настроению</span>
+                    <i data-lucide="heart-handshake" aria-hidden="true"></i>
+                    <span>По моим трекам</span>
                   </button>
                   <button
                     class="tab"
                     type="button"
                     role="tab"
                     aria-selected="false"
-                    data-wave-mode="personal"
+                    data-wave-mode="mood"
                   >
-                    <i data-lucide="heart-handshake" aria-hidden="true"></i>
-                    <span>По моим трекам</span>
+                    <i data-lucide="sparkles" aria-hidden="true"></i>
+                    <span>По настроению</span>
                   </button>
                 </div>
 
-                <div class="wave-mode-block" id="wave-mode-mood">
+                <div class="wave-mode-block" id="wave-mode-mood" hidden>
                   <div class="wave-chips" id="wave-mood-chips"></div>
                   <button
                     class="button wave-start"
@@ -203,7 +203,7 @@
                   </button>
                 </div>
 
-                <div class="wave-mode-block" id="wave-mode-personal" hidden>
+                <div class="wave-mode-block" id="wave-mode-personal">
                   <p class="wave-note">
                     Волна учитывает, что вы дослушиваете, включаете снова и пропускаете.
                     Избранное и плейлисты тоже помогают подобрать музыку.

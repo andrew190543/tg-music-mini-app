@@ -13,7 +13,8 @@ function createListeningTracker(audio, report) {
         track,
         fromSearch,
         seconds: 0,
-        milestone: 0,
+        // Only measured recommendations need a real start as the denominator.
+        milestone: track.wave_id ? -1 : 0,
       };
     }
     position = audio.currentTime;
@@ -25,18 +26,27 @@ function createListeningTracker(audio, report) {
     play.seconds += Math.max(0, now - position);
     position = now;
 
-    const duration = Math.round(Number.isFinite(audio.duration) && audio.duration > 0
-      ? audio.duration : play.track.duration);
-    const listened = Math.min(duration, Math.round(play.seconds));
-    if (!duration || !listened) return;
-
-    const fraction = listened / duration;
+    const length = Number.isFinite(audio.duration) && audio.duration > 0
+      ? audio.duration : play.track.duration;
+    if (!(length > 0) || !(play.seconds > 0)) return;
+    const fraction = play.seconds / length;
     const milestone = fraction >= 0.9 ? 2 : fraction >= 0.5 ? 1 : 0;
     const skipped = manualSkip && !audio.paused && !audio.ended && milestone === 0;
     if (!skipped && milestone <= play.milestone) return;
     play.milestone = milestone;
+
+    // The API stores whole seconds. Keep the reported value on the same side
+    // of the 10 s, 50% and 90% thresholds as the actual playback.
+    const duration = Math.max(1, Math.round(length));
+    const half = Math.ceil(duration / 2);
+    const complete = Math.ceil(duration * 9 / 10);
+    let listened = Math.floor(play.seconds);
+    if (milestone === 0) listened = Math.max(1, Math.min(half - 1, listened));
+    if (milestone === 1) listened = Math.max(half, Math.min(complete - 1, listened));
+    if (milestone === 2) listened = Math.max(complete, Math.min(duration, listened));
     report({
       play_id: play.id,
+      wave_id: play.track.wave_id,
       track_id: play.track.track_id,
       title: play.track.title.slice(0, 300),
       artist: play.track.artist.slice(0, 300),

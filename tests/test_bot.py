@@ -1,4 +1,7 @@
+import asyncio
+import logging
 from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
 import pytest
 from aiogram.client.session.aiohttp import AiohttpSession
@@ -6,6 +9,7 @@ from aiogram.enums import ParseMode
 from aiogram.types import MenuButtonWebApp
 
 import main
+from config import Settings
 from backend.frontend import load_frontend
 from bot.handlers import (
     build_menu_button,
@@ -16,6 +20,59 @@ from bot.handlers import (
     reset_menu_button_cache,
     send_welcome,
 )
+
+
+async def test_runtime_stops_get_updates_before_closing_bot_session(tmp_path, monkeypatch):
+    settings = Settings(
+        bot_token="123456:example", webapp_url="", host="127.0.0.1",
+        port=8080, db_path=tmp_path / "shutdown.db", log_level="INFO",
+    )
+    bot = main.create_bot(settings.bot_token, proxy_url="off")
+    started = asyncio.Event()
+    events = []
+
+    async def pending_request(bot, method, **kwargs):
+        assert method.__api_method__ == "getUpdates"
+        started.set()
+        try:
+            await asyncio.Future()
+        finally:
+            events.append("request finished")
+
+    async def close_session():
+        events.append("session closed")
+
+    monkeypatch.setattr(main, "get_trending_page", AsyncMock(return_value={}))
+    monkeypatch.setattr(main, "sync_menu_button", AsyncMock())
+    monkeypatch.setattr(main, "create_bot", lambda *args: bot)
+    monkeypatch.setattr(bot, "delete_webhook", AsyncMock())
+    monkeypatch.setattr(bot, "me", AsyncMock(return_value=SimpleNamespace(
+        username="test", full_name="test"
+    )))
+    monkeypatch.setattr(bot.session, "make_request", pending_request)
+    monkeypatch.setattr(bot.session, "close", close_session)
+    app = main.create_runtime_app(settings)
+    async with app.router.lifespan_context(app):
+        await asyncio.wait_for(started.wait(), timeout=3)
+    assert events == ["request finished", "session closed"]
+    assert app.state.bot is None
+
+
+def test_access_logs_omit_query_strings_and_keep_failures():
+    access_filter = main._QuietProbeFilter()
+    for path, status, visible in [
+        ("/api/search?q=private", 200, True),
+        ("/api/favorites?user_id=123456", 401, True),
+        ("/.env", 404, True),
+        ("/health", 200, False),
+        ("/api/health", 503, True),
+    ]:
+        record = logging.LogRecord(
+            "uvicorn.access", logging.INFO, __file__, 1, '%s - "%s %s HTTP/%s" %d',
+            ("local", "GET", path, "1.1", status), None,
+        )
+        assert access_filter.filter(record) is visible
+        assert record.getMessage() == f'local - "GET {path.partition("?")[0]} HTTP/1.1" {status}'
 
 
 class FakeMessage:

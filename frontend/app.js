@@ -2,6 +2,8 @@
   "use strict";
 
   const tg = window.Telegram?.WebApp;
+  const isGuest = Boolean(document.querySelector('meta[name="telegram-auth-required"]'))
+    && !hasTelegramWebAppInitData();
   const isIOS =
     /iPad|iPhone|iPod/.test(navigator.userAgent || "") ||
     (navigator.platform === "MacIntel" && navigator.maxTouchPoints > 1);
@@ -13,7 +15,7 @@
   const DEFAULT_VOLUME = 0.5;
   const PLAYER_STATE_STORAGE_KEY = "tg-music-player-state";
   const TRENDING_CACHE_STORAGE_KEY = "tg-music-trending-cache-v2";
-  const TRENDING_CACHE_MAX_AGE_MS = 30 * 60 * 1000;
+  const TRENDING_RECENT_LIMIT = 80;
   const PLAYER_STATE_PERSIST_MS = 5000;
   const PLAYER_STATE_MAX_QUEUE = 200;
   const SEARCH_LIMIT = 50;
@@ -258,6 +260,7 @@
   const audio = PlayerState.audio;
   let selectedFromSearch = false;
   const listening = window.createListeningTracker?.(audio, (progress) => {
+    if (isGuest) return;
     // Keep playback independent of connection quality and analytics failures.
     void fetch("/api/listening", {
       method: "POST",
@@ -1041,6 +1044,7 @@
   let activeTab = "search";
 
   function activateTab(name, { keepFocus = false, skipSearch = false } = {}) {
+    if (name === "library" && !canUseCollection()) return;
     if (searchHistoryHideTimer !== null) {
       window.clearTimeout(searchHistoryHideTimer);
       searchHistoryHideTimer = null;
@@ -1108,7 +1112,6 @@
   let popularTracks = [];
   let popularLoaded = false;
   let popularOffset = 0;
-  let popularTotal = 0;
   let popularHasMore = false;
   let popularLoadingMore = false;
   let popularMorePromise = null;
@@ -1136,32 +1139,44 @@
       if (!tracks.length) {
         return null;
       }
-      // Older caches stored every loaded page and the last page's hasMore.
-      const fresh =
-        parsed.pageSize === TRENDING_LIMIT &&
-        Date.now() - Number(parsed.savedAt || 0) < TRENDING_CACHE_MAX_AGE_MS;
       const total = Math.max(Number(parsed.total) || 0, parsed.tracks.length);
       const hasMore =
         total > tracks.length || (parsed.hasMore ?? tracks.length >= TRENDING_LIMIT);
-      return { tracks, fresh, total, hasMore };
+      return {
+        tracks, total, hasMore, nextOffset: tracks.length,
+        rotation: Number.isInteger(parsed.rotation) ? parsed.rotation : null,
+        recent: Array.isArray(parsed.recent) ? parsed.recent : [],
+        shown: Array.isArray(parsed.shown) ? parsed.shown : tracks.map((t) => t.track_id),
+      };
     } catch {
       return null;
     }
   }
 
-  function writeCachedTrending(tracks) {
-    if (!Array.isArray(tracks) || !tracks.length) {
-      return;
-    }
+  // Keep the order fixed across pagination, tab switches and search.
+  const cachedTrending = readCachedTrending();
+  let popularRotation = Math.floor(Math.random() * 2 ** 32);
+  let popularRecent = cachedTrending
+    ? [...cachedTrending.recent, ...cachedTrending.shown].slice(-TRENDING_RECENT_LIMIT)
+    : [];
+
+  function trendingUrl(offset) {
+    const url = `/api/trending?offset=${offset}&limit=${TRENDING_LIMIT}`;
+    if (popularRotation === null) return url;
+    return `${url}&rotation=${popularRotation}&recent=${encodeURIComponent(popularRecent.join(","))}`;
+  }
+
+  function writeCachedTrending(page, items) {
     try {
       window.localStorage.setItem(
         TRENDING_CACHE_STORAGE_KEY,
         JSON.stringify({
-          pageSize: TRENDING_LIMIT,
-          tracks: tracks.slice(0, TRENDING_LIMIT),
-          total: popularTotal,
-          hasMore: popularHasMore,
-          savedAt: Date.now(),
+          tracks: page.tracks.slice(0, TRENDING_LIMIT),
+          total: page.total,
+          hasMore: page.hasMore,
+          rotation: popularRotation,
+          recent: popularRecent,
+          shown: items.slice(0, TRENDING_LIMIT).map((t) => t.rotation_key || t.track_id),
         })
       );
     } catch {
@@ -1491,7 +1506,28 @@
     }
   }
 
-  async function loadTrending({ background = false } = {}) {
+  function showTrendingPage(page) {
+    if (page === cachedTrending) {
+      popularRotation = page.rotation;
+      popularRecent = page.recent;
+    }
+    popularTracks = page.tracks;
+    popularLoaded = true;
+    popularOffset = page.nextOffset;
+    popularHasMore = page.hasMore;
+    if (!lastOnlineSearchQuery && activeTab === "search") {
+      renderTracks(popularTracks);
+      syncQueueFromCards({
+        preserveCurrent: Boolean(audio.src || pendingResume),
+        onlyIfCatalog: true,
+      });
+      setSearchCount(pluralizeTracks(popularTracks.length));
+      hideSearchEmpty();
+    }
+    updateTrendingMoreUI();
+  }
+
+  async function loadTrending() {
     const requestId = ++searchRequestId;
     const generation = ++popularGeneration;
     if (searchTimer !== null) {
@@ -1508,21 +1544,19 @@
     const controller = new AbortController();
     activeListAbort = controller;
 
-    if (!background) {
-      setSearchHeading("Популярное");
-      setSearchCount("Загрузка…");
-      showCatalogSpinner();
-      updateTrendingMoreUI();
-    }
+    setSearchHeading("Популярное");
+    setSearchCount("Загрузка…");
+    showCatalogSpinner();
+    updateTrendingMoreUI();
 
     try {
       const payload = await fetchJson(
-        `/api/trending?offset=0&limit=${TRENDING_LIMIT}`,
+        trendingUrl(0),
         {
           headers: { Accept: "application/json" },
           signal: controller.signal,
-          timeoutMs: API_TIMEOUT_MS,
-          retries: 2,
+          timeoutMs: cachedTrending ? 8000 : API_TIMEOUT_MS,
+          retries: cachedTrending ? 0 : 2,
         }
       );
 
@@ -1531,31 +1565,11 @@
       }
 
       const page = parseTrendingPayload(payload, 0);
-      const tracks = page.tracks;
-
-      if (tracks.length) {
-        if (background && popularTracks.length > TRENDING_LIMIT) {
-          popularTotal = Math.max(popularTotal, page.total);
-          popularHasMore = page.hasMore || popularHasMore;
-          updateTrendingMoreUI();
-          return;
-        }
-        popularTracks = tracks;
-        popularLoaded = true;
-        popularOffset = page.nextOffset;
-        popularTotal = page.total;
-        popularHasMore = page.hasMore;
-        writeCachedTrending(tracks);
-        if (!lastOnlineSearchQuery && activeTab === "search") {
-          renderTracks(tracks);
-          syncQueueFromCards({
-            preserveCurrent: Boolean(audio.src || pendingResume),
-            onlyIfCatalog: true,
-          });
-          setSearchCount(pluralizeTracks(tracks.length));
-          hideSearchEmpty();
-        }
-        updateTrendingMoreUI();
+      if (page.tracks.length) {
+        writeCachedTrending(page, payload.items || payload);
+        showTrendingPage(page);
+      } else if (cachedTrending) {
+        showTrendingPage(cachedTrending);
       } else if (!popularTracks.length) {
         popularHasMore = false;
         updateTrendingMoreUI();
@@ -1568,12 +1582,14 @@
         );
       }
     } catch (error) {
-      if (requestId !== searchRequestId || error?.name === "AbortError") {
+      if (requestId !== searchRequestId || controller.signal.aborted) {
         return;
       }
       console.error("Trending failed:", error);
 
-      if (!popularTracks.length) {
+      if (cachedTrending) {
+        showTrendingPage(cachedTrending);
+      } else if (!popularTracks.length) {
         setSearchCount("Ошибка загрузки");
         popularLoaded = false;
         popularHasMore = false;
@@ -1615,7 +1631,7 @@
     popularMorePromise = (async () => {
       try {
         const payload = await fetchJson(
-          `/api/trending?offset=${requestedOffset}&limit=${TRENDING_LIMIT}`,
+          trendingUrl(requestedOffset),
           {
             headers: { Accept: "application/json" },
             signal: controller.signal,
@@ -1634,7 +1650,6 @@
         );
 
         popularOffset = Math.max(requestedOffset + page.tracks.length, page.nextOffset);
-        popularTotal = Math.max(popularTotal, page.total);
         popularHasMore = page.hasMore && page.tracks.length > 0;
 
         if (additions.length) {
@@ -1820,7 +1835,7 @@
   let searchHistoryHideTimer = null;
 
   async function loadSearchHistory({ clearLoaded = false } = {}) {
-    if (searchHistoryLoaded && !clearLoaded) {
+    if (isGuest || (searchHistoryLoaded && !clearLoaded)) {
       return searchHistoryItems;
     }
 
@@ -1976,11 +1991,13 @@
 
   searchHistoryClear?.addEventListener("click", async () => {
     try {
-      await fetchJson(authenticatedUrl("/api/search-history"), {
-        method: "DELETE",
-        timeoutMs: 10000,
-        retries: 0,
-      });
+      if (!isGuest) {
+        await fetchJson(authenticatedUrl("/api/search-history"), {
+          method: "DELETE",
+          timeoutMs: 10000,
+          retries: 0,
+        });
+      }
       searchHistoryItems = [];
       searchHistoryLoaded = true;
       hideSearchHistory();
@@ -2001,13 +2018,13 @@
     { vibe: "sad", title: "Грустный", meta: "Melancholy" },
   ];
 
-  let waveMode = "mood";
+  let waveMode = "personal";
   let waveVibe = WAVE_MOODS[0]?.vibe || "calm";
   let activeWaveVibe = waveVibe;
   let waveRequestId = 0;
   let waveAbort = null;
   let queueSource = "catalog";
-  let waveSource = "mood";
+  let waveSource = waveMode;
   const waveMore = document.getElementById("wave-more");
   const waveMoreBtn = document.getElementById("wave-more-btn");
   const waveLoader = document.getElementById("wave-loader");
@@ -2377,6 +2394,8 @@
             `/api/wave/mood?vibe=${encodeURIComponent(activeWaveVibe)}&limit=${WAVE_LIMIT}`
           );
     if (includeExclude) {
+      const waveId = waveTracks[0]?.wave_id;
+      if (waveSource === "personal" && waveId) url += `&wave_id=${waveId}`;
       const excludeIds = waveTracks.map((track) => track.track_id).filter(Boolean);
       if (excludeIds.length) {
         url += `&exclude=${encodeURIComponent(excludeIds.join(","))}`;
@@ -2506,6 +2525,7 @@
 
     return {
       track_id: card.dataset.trackId || "",
+      wave_id: card.dataset.waveId,
       title,
       artist,
       duration: parseDuration(duration),
@@ -2516,6 +2536,7 @@
   function normalizeTrack(track) {
     return {
       track_id: String(track?.track_id ?? track?.id ?? "").trim(),
+      wave_id: track?.wave_id,
       title: String(track?.title ?? "").trim() || "Без названия",
       artist: String(track?.artist ?? track?.uploader ?? "").trim(),
       duration: parseDuration(track?.duration),
@@ -2540,6 +2561,8 @@
 
   function storeFavorite(track) {
     const normalized = normalizeTrack(track);
+    // Future plays from the library are independent of this recommendation.
+    delete normalized.wave_id;
     if (!normalized.track_id) {
       return null;
     }
@@ -2980,14 +3003,15 @@
     return libraryFilter.trim().toLowerCase();
   }
 
-  function matchesLibraryFilter(track) {
-    const query = libraryFilterQuery();
-    if (!query) {
-      return true;
-    }
-    const title = String(track?.title || "").toLowerCase();
-    const artist = String(track?.artist || "").toLowerCase();
-    return title.includes(query) || artist.includes(query);
+  function filterLibraryTracks(tracks) {
+    const normalize = (text) => text.normalize("NFKC").toLowerCase().replace(/ё/g, "е");
+    const query = normalize(libraryFilterQuery());
+    if (!query) return tracks;
+    const terms = query.match(/[\p{L}\p{N}]+/gu) || [query];
+    return tracks.filter((track) => {
+      const text = normalize([track.artist, track.title].join(" "));
+      return terms.every((term) => text.includes(term));
+    });
   }
 
   function applyLibraryFilter() {
@@ -2997,7 +3021,7 @@
 
     if (openPlaylistId) {
       if (tracksLoadFailed || playlistTracksList.getAttribute("aria-busy") === "true") return;
-      const tracks = openPlaylistTracks.filter(matchesLibraryFilter);
+      const tracks = filterLibraryTracks(openPlaylistTracks);
       renderPlaylistTracksView(
         playlistTracksTitle?.textContent || "Плейлист",
         tracks
@@ -3024,9 +3048,7 @@
 
     const query = libraryFilterQuery();
     const all = [...PlayerState.favorites.values()];
-    const tracks = query
-      ? all.filter(matchesLibraryFilter)
-      : all;
+    const tracks = filterLibraryTracks(all);
     renderTrackList(libraryList, tracks);
     syncFavoritesToolbar();
 
@@ -3081,7 +3103,14 @@
     return `${count} плейлистов`;
   }
 
+  function canUseCollection() {
+    if (!isGuest) return true;
+    showAppToast("Откройте плеер в Telegram, чтобы пользоваться избранным и плейлистами.");
+    return false;
+  }
+
   function authenticatedUrl(path) {
+    if (isGuest) return path;
     const separator = path.includes("?") ? "&" : "?";
     return `${path}${separator}user_id=${encodeURIComponent(
       String(PlayerState.userId)
@@ -3479,7 +3508,7 @@
       const tracks = await fetchPlaylistTracks(id);
       if (openPlaylistId === id) {
         openPlaylistTracks = tracks;
-        renderPlaylistTracksView(playlist.title || "Плейлист", tracks.filter(matchesLibraryFilter));
+        renderPlaylistTracksView(playlist.title || "Плейлист", filterLibraryTracks(tracks));
       }
     } catch (error) {
       console.error("Playlist tracks load failed:", error);
@@ -3655,6 +3684,7 @@
   }
 
   function openPlaylistMenu(track) {
+    if (!canUseCollection()) return;
     const normalized = normalizeTrack(track);
     if (!normalized.track_id || !playlistMenu) {
       return;
@@ -3764,7 +3794,7 @@
   });
 
   async function loadFavorites({ force = false, quiet = false } = {}) {
-    if (favoritesLoading && !force) {
+    if (isGuest || (favoritesLoading && !force)) {
       return;
     }
 
@@ -3864,6 +3894,7 @@
     return {
       user_id: PlayerState.userId,
       track_id: normalized.track_id,
+      wave_id: normalized.wave_id,
       title: normalized.title,
       artist: normalized.artist,
       duration: normalized.duration,
@@ -3872,6 +3903,7 @@
   }
 
   async function toggleFavorite(track, button) {
+    if (!canUseCollection()) return false;
     const normalized = normalizeTrack(track);
     const trackId = normalized.track_id;
     if (!trackId || pendingLikeRequests.has(trackId)) {
@@ -4270,6 +4302,7 @@
       card.style.setProperty("--stagger-index", String(index));
     }
     card.dataset.trackId = track.track_id;
+    if (track.wave_id) card.dataset.waveId = track.wave_id;
     card.dataset.title = track.title;
     card.dataset.artist = track.artist;
     card.dataset.duration = String(track.duration || "");
@@ -6502,7 +6535,7 @@
   updateTabIndicators();
   setupMediaSession();
 
-  setWaveMode("mood");
+  setWaveMode(waveMode);
   renderWaveChips();
 
   restoreSavedPlayerState();
@@ -6513,31 +6546,8 @@
 
   updateTimeline();
 
-  const cachedTrending = readCachedTrending();
-  if (cachedTrending) {
-    popularTracks = cachedTrending.tracks;
-    popularLoaded = true;
-    popularOffset = cachedTrending.tracks.length;
-    popularTotal = cachedTrending.total;
-    popularHasMore = cachedTrending.hasMore;
-    setSearchHeading("Популярное");
-    renderTracks(popularTracks);
-    syncQueueFromCards({
-      preserveCurrent: Boolean(audio.src || pendingResume),
-      onlyIfCatalog: true,
-    });
-    setSearchCount(pluralizeTracks(popularTracks.length));
-    hideSearchEmpty();
-    updateTrendingMoreUI();
-    if (!cachedTrending.fresh) {
-      void loadTrending({ background: true });
-    }
-  } else {
-    setSearchHeading("Популярное");
-    setSearchCount("Загрузка…");
-    hideSearchEmpty();
-    loadTrending();
-  }
+  hideSearchEmpty();
+  loadTrending();
 
   window.TGMusicApp = {
     state: PlayerState,

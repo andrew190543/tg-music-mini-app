@@ -167,6 +167,27 @@ def test_trending_endpoint_propagates_service_results(tmp_path, monkeypatch):
         assert response.json() == []
 
 
+def test_public_entrypoint_does_not_expose_files_or_fallback_favorites(tmp_path, monkeypatch):
+    monkeypatch.setattr(api_module, "get_bot_token", lambda: AUTH_BOT_TOKEN)
+    monkeypatch.setattr(api_module, "get_auth_mode", lambda: "auto")
+    with TestClient(create_app(db_path=tmp_path / "test.db")) as client:
+        for path in ("/.env", "/.git/config", "/app/.env", "/config.json"):
+            assert client.get(path).status_code == 404
+        assert client.post("/api/graphql").status_code == 404
+        assert client.options("/").status_code == 405
+        assert "Disallow: /" in client.get("/robots.txt").text
+        index = client.get("/")
+        assert index.status_code == 200 and index.url.path == "/app/"
+        assert 'name="telegram-auth-required"' in index.text
+        assert AUTH_BOT_TOKEN not in index.text
+        assert client.get("/api/favorites?user_id=123456").status_code == 401
+        headers = {"Authorization": f"tma {_signed_init_data(12)}"}
+        assert client.get("/api/favorites", headers=headers).status_code == 200
+        monkeypatch.setattr(api_module, "get_auth_mode", lambda: "off")
+        assert 'name="telegram-auth-required"' not in client.get("/app/").text
+        assert client.get("/api/favorites?user_id=123456").status_code == 200
+
+
 def test_frontend_revisions_follow_live_edits(tmp_path):
     index = tmp_path / "index.html"
     index.write_text(
@@ -1036,6 +1057,90 @@ def test_listening_progress_is_verified_bounded_and_counted_once(tmp_path, monke
         assert profile(88) == []
 
 
+def test_wave_comparison_keeps_one_variant_per_launch_and_counts_real_plays(tmp_path, monkeypatch):
+    from backend.wave_report import read_metrics, wave_report
+
+    path = tmp_path / "wave.db"
+    profiles = []
+    tracks = [
+        {"track_id": tid, "title": tid, "artist": "New", "duration": 200}
+        for tid in ("one", "two", "three")
+    ]
+
+    async def personal(favorites, limit):
+        profiles.append({t["track_id"]: t["taste_score"] for t in favorites})
+        return tracks[:limit]
+
+    async def mood(vibe, limit):
+        return tracks[:limit]
+
+    monkeypatch.setattr(api_module, "get_wave_personalized", personal)
+    monkeypatch.setattr(api_module, "get_wave_by_mood", mood)
+    variants = iter(("favorites", "personal"))
+    monkeypatch.setattr(api_module.secrets, "choice", lambda options: next(variants))
+    monkeypatch.setattr(api_module, "wave_comparison_enabled", lambda: True)
+    url = "/api/wave/personalized?user_id=7"
+    with TestClient(create_app(db_path=path)) as client:
+        def listen(track, play_id, seconds, **changes):
+            payload = {**track, "play_id": play_id, "user_id": 7, "listened": seconds, **changes}
+            response = client.post("/api/listening", json=payload)
+            assert response.status_code == 204, response.text
+
+        _wave_favorites(client, 7, ["liked"])
+        assert client.get(url).json() == tracks  # no listening history yet
+        listen({**tracks[0], "track_id": "seed"}, "history-1", 190)
+        monkeypatch.setattr(api_module, "wave_comparison_enabled", lambda: False)
+        assert client.get(url).json() == tracks
+        assert profiles[-1] == {"liked": 10, "seed": 4}
+        monkeypatch.setattr(api_module, "wave_comparison_enabled", lambda: True)
+        assert client.get("/api/wave/mood?vibe=calm&user_id=7").json() == tracks
+
+        first = client.get(url + "&limit=1").json()[0]
+        wave_id = first["wave_id"]
+        assert profiles[-1] == {"liked": 10, "seed": 0}
+        assert read_metrics(path) == {}
+        listen(first, "control-1", 1)
+        page = client.get(url + f"&wave_id={wave_id}&exclude=one").json()
+        assert [t["wave_id"] for t in page] == [wave_id, wave_id]
+        assert profiles[-1] == {"liked": 10, "seed": 0}
+        assert "one" not in profiles[-1]  # a start alone cannot train the profile
+        listen(first, "control-1", 9, skipped=True)
+        listen(first, "control-1", 9, skipped=True)
+        listen(first, "repeat-1", 190)
+        listen(page[0], "control-2", 10, skipped=True)
+        listen(page[1], "not-wave", 190, wave_id=None)
+        listen(page[1], "outsider", 190, user_id=8)
+        assert client.get(f"/api/wave/personalized?user_id=8&wave_id={wave_id}").json() == tracks
+
+        personal_wave = client.get(url).json()
+        assert profiles[-1]["seed"] == 4
+        assert personal_wave[0]["wave_id"] != wave_id
+        save = {"user_id": 7, **personal_wave[0]}
+        playlist = client.post("/api/playlists", json={"user_id": 7, "title": "List"}).json()
+        add_url = f"/api/playlists/{playlist['id']}/tracks"
+        assert client.post(add_url, json=save).json()["added"]
+        assert client.post("/api/favorites", json=save).json()["added"]
+        assert not client.post("/api/favorites", json=save).json()["added"]
+        listen(personal_wave[0], "personal-1", 180)
+        listen(personal_wave[0], "personal-1", 100)
+        listen(personal_wave[1], "personal-2", 179)
+        assert client.post("/api/favorites", json={"user_id": 7, **personal_wave[1]}).json()["added"]
+        assert client.post(add_url, json={"user_id": 7, **personal_wave[2]}).json()["added"]
+        assert all("wave_id" not in t for t in client.get("/api/favorites?user_id=7").json())
+
+    results = read_metrics(path)
+    assert dict(results["favorites"]) == {
+        "variant": "favorites", "listeners": 1, "waves": 1, "starts": 2,
+        "early": 1, "completed": 0, "saved": 0,
+    }
+    assert dict(results["personal"]) == {
+        "variant": "personal", "listeners": 1, "waves": 1, "starts": 2,
+        "early": 0, "completed": 1, "saved": 2,
+    }
+    report = wave_report(path)
+    assert "-50.0 п.п." in report and "+50.0 п.п." in report and "+100.0 п.п." in report
+
+
 def test_wave_learns_from_listens_and_skips_without_likes(tmp_path, monkeypatch):
     from backend import audio_service
 
@@ -1883,6 +1988,37 @@ def test_trending_paginated_endpoint_returns_slices_and_has_more(tmp_path, monke
         d3 = p3.json()
         assert len(d3["items"]) == 5
         assert d3["has_more"] is False
+
+
+def test_trending_rotation_uses_song_names_across_visits_and_provider_changes(tmp_path, monkeypatch):
+    from backend import audio_service
+
+    chart = [
+        {"track_id": f"yt_{i}", "artist": f"Artist {i}", "title": f"Song {i}"}
+        for i in range(120)
+    ]
+    monkeypatch.setattr(audio_service, "TRENDING_DEEP_CACHE", {
+        "tracks": chart, "updated_at": time.monotonic(), "empty_at": 0.0, "exhausted": True,
+    })
+    with TestClient(create_app(db_path=tmp_path / "rotation.db")) as client:
+        recent = []
+        visits = []
+        for visit in range(7):
+            params = {"offset": 0, "limit": 20, "rotation": visit, "recent": ",".join(recent)}
+            response = client.get("/api/trending", params=params)
+            assert response.status_code == 200
+            page = response.json()["items"]
+            songs = {(t["artist"], t["title"]) for t in page}
+            assert len(songs) == 20
+            assert all(songs.isdisjoint(previous) for previous in visits[-4:])
+            visits.append(songs)
+            recent = (recent + [t["rotation_key"] for t in page])[-80:]
+            if visit == 1:
+                for i, track in enumerate(chart):
+                    track["track_id"] = f"deezer:{1000 + i}"
+
+        assert client.get("/api/trending", params=params).json()["items"] == page
+        assert all("rotation_key" not in t for t in chart)
 
 
 def test_wave_endpoints_forward_and_filter_exclude_ids(tmp_path, monkeypatch):

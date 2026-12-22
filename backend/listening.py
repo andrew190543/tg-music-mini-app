@@ -2,11 +2,23 @@
 
 from typing import Any
 
+from .similarity import apply_history_similarity
+
+
+def is_early_skip(play: dict[str, Any]) -> bool:
+    return bool(play["skipped"] and play["listened"] < 10 and play["listened"] * 2 < play["duration"])
+
+
+def is_completed(play: dict[str, Any]) -> bool:
+    return play["listened"] * 10 >= play["duration"] * 9
+
 
 def build_taste_profile(
     favorites: list[dict[str, Any]],
     playlist_tracks: list[dict[str, Any]],
     plays: list[dict[str, Any]],
+    *,
+    favorites_only: bool = False,
 ) -> list[dict[str, Any]]:
     tracks: dict[str, dict[str, Any]] = {}
 
@@ -25,6 +37,12 @@ def build_taste_profile(
 
     for favorite in favorites:
         entry(favorite)["taste_score"] += 10
+    if favorites_only:
+        # The control keeps the same repeat exclusions without weighting feedback.
+        for track in playlist_tracks + plays:
+            entry(track)
+        return list(tracks.values())
+
     in_playlists: set[str] = set()
     for track in playlist_tracks:
         if track["track_id"] not in in_playlists:
@@ -39,10 +57,10 @@ def build_taste_profile(
         if listened * 2 < duration:
             if play["skipped"]:
                 item["skips"] += 1
-                item["taste_score"] -= 4 if listened < 10 else 1
+                item["taste_score"] -= 4 if is_early_skip(play) else 1
             continue
 
-        if listened * 10 >= duration * 9:
+        if is_completed(play):
             item["taste_score"] += 8 if play["track_id"] in completed else 4
             completed.add(play["track_id"])
         else:
@@ -50,4 +68,6 @@ def build_taste_profile(
         if play["from_search"]:
             item["taste_score"] += 3
 
-    return list(tracks.values())
+    profile = list(tracks.values())
+    apply_history_similarity(profile, plays)
+    return profile

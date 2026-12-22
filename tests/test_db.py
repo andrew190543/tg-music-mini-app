@@ -80,6 +80,37 @@ async def test_play_history_migrates_existing_library(database):
     assert await database.playlist_seeds(43) == []
 
 
+async def test_wave_report_is_read_only_and_recommendations_are_bounded(database, monkeypatch):
+    from backend.wave_report import read_metrics, wave_report
+
+    missing = database.path.with_name("missing.db")
+    assert read_metrics(missing) == {}
+    assert not missing.exists()
+    await database.connection.execute("DROP TABLE wave_recommendations")
+    assert read_metrics(database.path) == {}
+    await database.close()
+    await database.connect()
+
+    monkeypatch.setattr("backend.db.MAX_WAVE_RECOMMENDATIONS", 2)
+    await database.register_wave(1, "old", "favorites", [TRACK])
+    await database.register_wave(2, "old", "personal", [TRACK])
+    await database.register_wave(1, "new", "personal", [TRACK, {**TRACK, "track_id": "more"}])
+    assert await database.wave_variant(1, "old") is None
+    assert await database.wave_variant(2, "old") == "personal"
+
+    play = {
+        **TRACK, "wave_id": "new", "play_id": "new-play", "listened": 2,
+        "skipped": False, "from_search": False,
+    }
+    await database.record_play(1, {**play, "track_id": "outside"})
+    assert read_metrics(database.path) == {}
+    await database.record_play(1, play)
+    assert await database.recent_plays(1) == []
+    assert "нужны прослушивания обоих вариантов" in wave_report(database.path)
+    await database.register_wave(1, "new", "personal", [TRACK])
+    assert read_metrics(database.path)["personal"]["starts"] == 1
+
+
 async def test_profile_combines_favorites_playlists_and_manual_skips(database):
     from backend.api import _load_user_taste_context
 
@@ -92,11 +123,12 @@ async def test_profile_combines_favorites_playlists_and_manual_skips(database):
             **TRACK, "play_id": f"manual-{elapsed}", "listened": elapsed,
             "skipped": True, "from_search": True,
         })
-    profile = await _load_user_taste_context(database, 7)
+    profile, variant = await _load_user_taste_context(database, 7)
+    assert variant is None
     assert len(profile) == 1
     assert profile[0]["taste_score"] == 10 + 6 - 4 - 1
     assert profile[0]["skips"] == 2
-    assert await _load_user_taste_context(database, 8) == []
+    assert await _load_user_taste_context(database, 8) == ([], None)
 
 
 async def test_search_history_is_limited_and_clearable(database):

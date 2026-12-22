@@ -120,15 +120,15 @@ async def sync_menu_button(bot: Bot, webapp_url: str | None = None) -> bool:
 
 
 class _QuietProbeFilter(logging.Filter):
-    """Drop access-log records for high-frequency health probes."""
+    """Keep routes and statuses, without logging personal queries or media URLs."""
 
     def filter(self, record: logging.LogRecord) -> bool:
-        message = record.getMessage()
-        return not any(
-            f'"{method} {path} ' in message
-            for method in ("GET", "HEAD")
-            for path in QUIET_PATHS
-        )
+        if not isinstance(record.args, tuple) or len(record.args) != 5:
+            return True
+        client, method, target, version, status = record.args
+        path = target.partition("?")[0]
+        record.args = (client, method, path, version, status)
+        return not (method in ("GET", "HEAD") and path in QUIET_PATHS and status < 400)
 
 
 async def _watch_menu_button(bot: Bot) -> None:
@@ -140,7 +140,7 @@ async def _watch_menu_button(bot: Bot) -> None:
 
 
 async def _run_bot_polling(
-    settings: Settings, app: FastAPI | None = None
+    settings: Settings, dispatcher: Dispatcher, app: FastAPI
 ) -> None:
     """Run aiogram polling in the background while the token is configured."""
     if not settings.bot_enabled:
@@ -150,13 +150,11 @@ async def _run_bot_polling(
         )
         return
 
-    dispatcher = create_dispatcher()
     delay = POLLING_BACKOFF_MIN_SECONDS
 
     while True:
         bot = create_bot(settings.bot_token, settings.bot_proxy_url)
-        if app is not None:
-            app.state.bot = bot
+        app.state.bot = bot
         menu_watcher: asyncio.Task[None] | None = None
         try:
             await sync_menu_button(bot)
@@ -175,7 +173,8 @@ async def _run_bot_polling(
             menu_watcher = asyncio.create_task(
                 _watch_menu_button(bot), name="menu-button-watcher"
             )
-            await dispatcher.start_polling(bot, handle_signals=False)
+            # The outer finally owns the session, including failures during startup.
+            await dispatcher.start_polling(bot, handle_signals=False, close_bot_session=False)
             return
         except asyncio.CancelledError:
             logger.info("Telegram bot polling stopped")
@@ -189,7 +188,7 @@ async def _run_bot_polling(
                 delay,
             )
         finally:
-            if app is not None and getattr(app.state, "bot", None) is bot:
+            if app.state.bot is bot:
                 app.state.bot = None
             if menu_watcher is not None:
                 menu_watcher.cancel()
@@ -216,17 +215,27 @@ def build_lifespan(settings: Settings):
         warm_task = asyncio.create_task(
             get_trending_page(0, 20), name="trending-warmup"
         )
+        dispatcher = create_dispatcher()
         bot_task = asyncio.create_task(
-            _run_bot_polling(settings, app=app), name="telegram-bot-polling"
+            _run_bot_polling(settings, dispatcher, app), name="telegram-bot-polling"
         )
         try:
             yield
         finally:
             request_audio_service_shutdown()
             warm_task.cancel()
-            bot_task.cancel()
             for task in list(getattr(app.state, "bulk_download_tasks", {}).values()):
                 task.cancel()
+            if not bot_task.done():
+                # Directly cancelling start_polling leaves aiogram's getUpdates running.
+                try:
+                    await asyncio.wait_for(dispatcher.stop_polling(), timeout=5)
+                except RuntimeError:
+                    # The bot is still setting up, or waiting to reconnect.
+                    bot_task.cancel()
+                except asyncio.TimeoutError:
+                    logger.warning("Telegram polling shutdown timed out")
+                    bot_task.cancel()
             for task in list(getattr(app.state, "bulk_download_tasks", {}).values()):
                 with contextlib.suppress(asyncio.CancelledError, Exception):
                     await task
@@ -281,7 +290,13 @@ def main() -> None:
         timeout_keep_alive=75,
         timeout_graceful_shutdown=15,
     )
-    _GracefulServer(config).run()
+    server = _GracefulServer(config)
+    try:
+        server.run()
+    except KeyboardInterrupt:
+        # Uvicorn replays SIGINT after the lifespan has finished.
+        if not server.should_exit:
+            raise
 
 
 if __name__ == "__main__":

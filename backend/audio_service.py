@@ -2476,6 +2476,38 @@ def _best_thumbnail(entry: Mapping[str, Any]) -> str:
     return _normalize_thumbnail_url(best_url)
 
 
+_COUNT_SCALES = {
+    "k": 1_000, "тыс": 1_000,
+    "m": 1_000_000, "млн": 1_000_000,
+    "b": 1_000_000_000, "млрд": 1_000_000_000,
+}
+
+
+def _parse_search_count(value: Any) -> int | None:
+    """Read full and compact counters, including '1.9B' and '7,4 млн'."""
+    if isinstance(value, int) and not isinstance(value, bool):
+        return value if value >= 0 else None
+    if not isinstance(value, str):
+        return None
+    text = re.sub(r"\s+", "", value.lower())
+    text = re.sub(r"(?:views?|plays?|просмотр(?:ов|а)?|прослушивани[йяе])$", "", text)
+    if re.fullmatch(r"\d{1,15}|\d{1,3}(?:[.,]\d{3}){1,4}", text):
+        return int(text.replace(",", "").replace(".", ""))
+    match = re.fullmatch(r"(\d{1,6}(?:[.,]\d{1,3})?)([kmb]|тыс|млн|млрд)\.?", text)
+    if not match:
+        return None
+    return round(float(match[1].replace(",", ".")) * _COUNT_SCALES[match[2]])
+
+
+def _search_counts(item: Mapping[str, Any]) -> dict[str, int]:
+    for key in ("view_count", "views", "viewCount", "plays", "playCount"):
+        if key in item:
+            count = _parse_search_count(item[key])
+            if count is not None:
+                return {"view_count": count}
+    return {}
+
+
 def _ytmusic_item_to_track(
     item: Mapping[str, Any],
     *,
@@ -2517,6 +2549,7 @@ def _ytmusic_item_to_track(
         "artist": artist,
         "duration": duration,
         "thumbnail": _best_thumbnail(item),
+        **(_search_counts(item) if for_search else {}),
     }
 
 
@@ -2554,13 +2587,19 @@ def _deezer_item_to_track(
     duration = _coerce_duration(item.get("duration"))
     if duration > 0 and not (min_seconds <= duration <= max_seconds):
         return None
-    return {
+    track = {
         "track_id": f"deezer:{deezer_id}",
         "title": title,
         "artist": artist,
         "duration": duration or 180,
         "thumbnail": thumbnail,
     }
+    if for_search:
+        # Deezer's rank is relative popularity, not a play count.
+        rank = _parse_search_count(item.get("rank"))
+        if rank is not None:
+            track["popularity_rank"] = rank
+    return track
 
 
 def _refine_search_query(query: str) -> str:
@@ -2780,7 +2819,6 @@ def _score_search_track(
     query_norm: str,
     query_tokens: list[str],
     query_variants: set[str],
-    provider_index: int,
 ) -> float:
     raw_title = str(track.get("title") or "").strip()
     raw_artist = str(track.get("artist") or "").strip()
@@ -2809,6 +2847,12 @@ def _score_search_track(
 
     if len(query_tokens) >= 2 and title_recall > 0.0 and artist_recall > 0.0:
         score += 0.8
+        # A channel sharing one word with the artist is weaker than an artist
+        # credit, especially when the song title contains a typo.
+        if main_artist and (
+            query_norm.startswith(f"{main_artist} ") or query_norm.endswith(f" {main_artist}")
+        ):
+            score += 0.6
 
     # Compare complete phrases, with and without credits, in both orders.
     candidate_strings = title_forms | {
@@ -2859,9 +2903,14 @@ def _score_search_track(
         elif not variants and not query_variants:
             score += 0.8
 
-    # Use provider order as a mild tie-breaker.
-    score += 0.45 / (1.0 + 0.25 * provider_index)
     return score
+
+
+def _matches_search_artist(track: Mapping[str, Any], phrase: str) -> bool:
+    artist = _strip_search_noise(track.get("artist"))
+    return phrase == _normalize_search_text(artist) or any(
+        phrase == _normalize_search_text(name) for name in artist.split(",")
+    )
 
 
 def _rank_search_tracks(
@@ -2875,6 +2924,7 @@ def _rank_search_tracks(
     # Match the song itself separately so "remix" cannot make another
     # song by the same artist more relevant than the requested title.
     song_query = _strip_search_noise(query)
+    phrase = _normalize_search_text(song_query)
     for name, pattern in _SEARCH_VARIANT_PATTERNS:
         if name in query_variants:
             song_query = pattern.sub(" ", song_query)
@@ -2883,19 +2933,29 @@ def _rank_search_tracks(
     if not query_tokens:
         return list(tracks)
 
-    scored: list[tuple[float, int, dict[str, Any]]] = []
-    for idx, track in enumerate(tracks):
+    def popularity(track: dict[str, Any]) -> int:
+        return track.get("view_count", track.get("popularity_rank", -1))
+
+    # A single artist named like a song should not take over a title search.
+    artists = [track for track in tracks if phrase and _matches_search_artist(track, phrase)]
+    by_artist = len(artists) >= 2 and any(popularity(t) >= 0 for t in artists)
+    has_counts = any(popularity(t) >= 0 for t in tracks)
+
+    def order(item: tuple[int, dict[str, Any]]) -> tuple[bool, float, float]:
+        idx, track = item
         track_score = _score_search_track(
             track,
             query_norm=query_norm,
             query_tokens=query_tokens,
             query_variants=query_variants,
-            provider_index=idx,
         )
-        scored.append((track_score, idx, track))
+        if not has_counts:
+            track_score += 0.45 / (1.0 + 0.25 * idx)
+        if by_artist and _matches_search_artist(track, phrase):
+            return True, popularity(track), track_score
+        return False, track_score, popularity(track)
 
-    scored.sort(key=lambda item: (-item[0], item[1]))
-    return [item[2] for item in scored]
+    return [track for _, track in sorted(enumerate(tracks), key=order, reverse=True)]
 
 
 # --------------------------------------------------------------------- search
@@ -3017,6 +3077,7 @@ def _search_yt_tracks_sync(
                 "artist": _extract_yt_artist(entry),
                 "duration": _coerce_duration(entry.get("duration")),
                 "thumbnail": _best_thumbnail(entry),
+                **(_search_counts(entry) if not is_direct_url else {}),
             }
         )
         if is_direct_url and len(results) >= limit:
@@ -3115,11 +3176,11 @@ async def _include_search_videos(
     keep_catalog_lead = False
     if songs:
         top_versions = _search_track_variants(songs[0])
+        if phrase and _matches_search_artist(songs[0], phrase):
+            return songs
         if requested and requested <= top_versions:
             return songs
         if not requested and not top_versions:
-            if phrase == _normalize_search_text(songs[0].get("artist")):
-                return songs
             if _matches_full_search(songs[0], phrase):
                 if limit == 1 or not _has_competing_artists(songs, phrase):
                     return songs
@@ -3808,7 +3869,7 @@ async def _fetch_deep_trending_cascade(
             )
             if not snap:
                 snap = await _run_in_io_pool(_load_trending_snapshot_sync)
-            pool = _merge_by_track_id([], snap, desired, max_per_artist=max_artist)
+            pool = _merge_by_track_id([], snap, desired, max_per_artist=3)
         except Exception:
             logger.debug("Не удалось загрузить глубокий снимок трендов", exc_info=True)
 
@@ -3851,8 +3912,38 @@ async def _refresh_deep_trending_cache(
     return result
 
 
+@functools.lru_cache(maxsize=1024)
+def _trending_song_key(artist: str, title: str) -> str:
+    """Keep the same song identifiable when a chart switches providers."""
+    pair = _chart_keys({"artist": artist, "title": title})
+    return hashlib.blake2s("\n".join(pair).encode(), digest_size=6).hexdigest()
+
+
+def _rotate_trending_pool(
+    pool: list[dict[str, Any]], rotation: int, recent: list[str]
+) -> list[dict[str, Any]]:
+    # Keep one order for the whole visit. Expanding 120 -> 300 must only append.
+    rng = random.Random(rotation)
+    history = {key: i for i, key in enumerate(recent)}
+    ranked = []
+    for rank, track in enumerate(pool[:TRENDING_DEEP_POOL_SIZE]):
+        key = _trending_song_key(track.get("artist") or "", track.get("title") or "")
+        # Older clients saved track IDs, before we identified songs across charts.
+        last = history.get(key, history.get(track["track_id"]))
+        # Unseen songs first, then older opening pages before newer ones.
+        group = 0 if last is None else 1 + last // 20
+        # Prefer chart leaders, but give lower-ranked songs a turn as well.
+        priority = (group, rank + rng.random() * TRENDING_DEEP_POOL_SIZE)
+        ranked.append((priority, track, key))
+    ranked.sort(key=lambda item: item[0])
+    return [
+        {**track, "rotation_key": key} for _, track, key in ranked
+    ] + pool[TRENDING_DEEP_POOL_SIZE:]
+
+
 async def get_trending_page(
-    offset: int = 0, limit: int = 20
+    offset: int = 0, limit: int = 20, *,
+    rotation: int | None = None, recent: list[str] | None = None,
 ) -> dict[str, Any]:
     """Return a paginated slice of trending tracks backed by a 100+ deep pool."""
     try:
@@ -3933,6 +4024,8 @@ async def get_trending_page(
         pool = list(fallback)
         exhausted = True
 
+    if rotation is not None and safe_offset < TRENDING_DEEP_POOL_SIZE:
+        pool = _rotate_trending_pool(pool, rotation, recent or [])
     items = pool[safe_offset : safe_offset + safe_limit]
     end_index = safe_offset + len(items)
     has_more = end_index < len(pool) or (
@@ -4574,11 +4667,17 @@ def build_taste_profile(
     return profile
 
 
+_WAVE_TRIBUTE_RE = re.compile(
+    r"\b(?:originally\s+(?:performed|recorded|sung)\s+by|made\s+popular\s+by|in\s+the\s+style\s+of)\b",
+    re.IGNORECASE,
+)
+
+
 def _is_wave_track(
     track: Mapping[str, Any], *, allow_unknown_duration: bool = False
 ) -> bool:
     title = str(track.get("title") or "").strip()
-    if not title or TITLE_EXCLUDE_RE.search(title):
+    if not title or TITLE_EXCLUDE_RE.search(title) or _WAVE_TRIBUTE_RE.search(title):
         return False
     duration = _coerce_duration(track.get("duration"))
     if duration <= 0:
@@ -5363,6 +5462,7 @@ def _select_weighted_favorite_seeds(
                 "duration": _coerce_duration(fav.get("duration")),
                 "artist_key": artist_key,
                 "weight": min(score, 30),
+                "history_similarity": fav.get("history_similarity", 0),
             }
         )
 
@@ -5380,8 +5480,12 @@ def _select_weighted_favorite_seeds(
             if item["artist_key"] and item["artist_key"] in used_artists:
                 base_weight *= 0.35
             weights.append(base_weight)
-        if not selected and max(weights) > min(weights):
-            chosen = pool[weights.index(max(weights))]
+        if not selected and (
+            max(weights) > min(weights) or any(t["history_similarity"] for t in pool)
+        ):
+            # History breaks ties only for the first radio seed. Later seeds
+            # keep the weighted rotation and artist diversity.
+            chosen = max(pool, key=lambda t: (t["weight"], t["history_similarity"]))
         else:
             chosen = random.choices(pool, weights=weights, k=1)[0]
         pool.remove(chosen)
@@ -7309,7 +7413,9 @@ async def _download_audio_to_cache(
             )
             active_destination = _stream_cache_path(destination.parent, key, active_info)
             _ensure_protected(active_destination)
-            return await _download_current()
+            result = await _download_current()
+            logger.info("Аудио для %r загружено по обновлённой ссылке CDN", track_id)
+            return result
 
     try:
         try:
@@ -7348,7 +7454,7 @@ async def _download_audio_to_cache(
             ) from primary_exc
 
         try:
-            return await _download_via_ytdlp(
+            result = await _download_via_ytdlp(
                 track_id,
                 active_destination,
                 active_info.yt_id,
@@ -7356,6 +7462,9 @@ async def _download_audio_to_cache(
                 protect_path=protect_path or _ensure_protected,
                 timeout=fallback_budget,
             )
+            source = "превью Deezer" if result[1] else "yt-dlp"
+            logger.info("Резервная загрузка для %r завершена (%s)", track_id, source)
+            return result
         except asyncio.CancelledError:
             raise
         except Exception as fallback_exc:
