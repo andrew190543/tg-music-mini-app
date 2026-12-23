@@ -213,6 +213,26 @@ class Database:
             await self.connection.commit()
             return not existed
 
+    async def import_favorites(self, user_id: int, tracks: list[dict[str, Any]]) -> int:
+        """Insert a confirmed batch without changing existing likes or wave metrics."""
+        async with self._lock:
+            try:
+                # Favorites are read newest first, including ties on added_at.
+                async with self.connection.executemany(
+                    """
+                    INSERT INTO favorites (user_id, track_id, title, artist, duration, thumbnail, url)
+                    VALUES (:user_id, :track_id, :title, :artist, :duration, :thumbnail, :url)
+                    ON CONFLICT(user_id, track_id) DO NOTHING;
+                    """,
+                    [{**track, "user_id": user_id} for track in reversed(tracks)],
+                ) as cursor:
+                    added = cursor.rowcount
+                await self.connection.commit()
+                return added
+            except BaseException:
+                await self.connection.rollback()
+                raise
+
     async def remove_favorite(self, user_id: int, track_id: str) -> bool:
         cleaned_id = str(track_id or "").strip()
         if not cleaned_id:

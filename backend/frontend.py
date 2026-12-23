@@ -13,7 +13,7 @@ from starlette.types import Scope
 from config import BASE_DIR
 
 FRONTEND_DIR = BASE_DIR / "frontend"
-ASSETS = ("style.css", "listening.js", "app.js")
+ASSETS = ("style.css", "listening.js", "import.js", "app.js")
 
 
 @lru_cache(maxsize=4)

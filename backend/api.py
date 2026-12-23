@@ -28,6 +28,7 @@ from starlette.background import BackgroundTask
 
 from config import get_auth_mode, get_bot_token, load_settings, wave_comparison_enabled
 
+from . import favorite_import
 from .audio_service import (
     AudioServiceError,
     PreparedAudio,
@@ -218,6 +219,7 @@ class _SlidingWindowLimiter:
 
 
 _search_limiter = _SlidingWindowLimiter(max_requests=30, window_seconds=60.0)
+_import_limiter = _SlidingWindowLimiter(max_requests=60)
 _wave_limiter = _SlidingWindowLimiter(max_requests=20, window_seconds=60.0)
 _listening_limiter = _SlidingWindowLimiter(max_requests=120)
 _stream_limiter = _SlidingWindowLimiter(max_requests=60, window_seconds=60.0)
@@ -1088,6 +1090,26 @@ def create_app(
             _unlink_quietly(prepared.cleanup_path)
 
     # --------------------------------------------------------------- favorites
+
+    @app.post("/api/favorites/import/preview", tags=["favorites"])
+    async def preview_import(payload: favorite_import.PreviewRequest, request: Request):
+        _resolve_user_id(request, payload.user_id)
+        lookups = payload.lookups
+        if lookups > 8:
+            raise HTTPException(status_code=422, detail="At most 8 external lookups per batch")
+        if lookups:
+            _import_limiter.check(request)
+        return await favorite_import.preview(payload.songs)
+
+    @app.post("/api/favorites/import", tags=["favorites"])
+    async def save_import(payload: favorite_import.SaveRequest, request: Request):
+        user_id = _resolve_user_id(request, payload.user_id)
+        tracks = [
+            _favorite_track(FavoriteCreate(**track.model_dump()))
+            for track in payload.tracks
+        ]
+        added = await request.app.state.db.import_favorites(user_id, tracks)
+        return {"added": added, "existing": len(tracks) - added}
 
     @app.get("/api/favorites/download", tags=["downloads", "favorites"])
     async def download_favorites_zip(

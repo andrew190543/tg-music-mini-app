@@ -188,26 +188,123 @@ def test_public_entrypoint_does_not_expose_files_or_fallback_favorites(tmp_path,
         assert client.get("/api/favorites?user_id=123456").status_code == 200
 
 
+def test_import_matches_versions_without_writing_history_or_favorites(tmp_path, monkeypatch):
+    from backend import audio_service
+
+    original = dict(track_id="abcdefghi12", title="Song", artist="Band", duration=210)
+    remix = dict(original, track_id="abcdefghi34", title="Song (Remix)")
+    other = dict(original, track_id="abcdefghi56", artist="Other")
+    queries = []
+
+    async def lookup(query, limit):
+        queries.append(query)
+        if query == "Failed lookup":
+            raise AudioServiceError("offline")
+        if query == "Solo Song":
+            return [other]
+        if query == "Band Song":
+            return [remix, other, original]
+        return []
+
+    monkeypatch.setattr(audio_service, "search_tracks", lookup)
+    songs = [
+        {"artist": "Band", "title": "Song"},
+        {"artist": "Band", "title": "Song", "duration": 120},
+        {"artist": "Solo", "title": "Song"},
+        {"artist": "Failed", "title": "lookup"},
+        {"artist": "Missing", "title": "song"},
+        {"title": "https://example.test/"},
+        {"video_id": "Wxyz1234567", "artist": "Band", "title": "Song"},
+    ]
+    with TestClient(create_app(db_path=tmp_path / "import.db")) as client:
+        result = client.post("/api/favorites/import/preview", json={"user_id": 8, "songs": songs})
+        assert result.status_code == 200
+        rows = result.json()
+        assert [r["status"] for r in rows] == [
+            "match", "review", "review", "error", "missing", "missing", "match",
+        ]
+        assert rows[0]["track"]["track_id"] == original["track_id"]
+        assert rows[-1]["track"]["track_id"] == songs[-1]["video_id"]
+        assert len(queries) == 5 and not any("://" in q for q in queries)
+        assert client.get("/api/search-history?user_id=8").json() == []
+        assert client.get("/api/favorites?user_id=8").json() == []
+
+
+def test_import_matches_takeout_by_video_id_and_leaves_remixes_unchecked(tmp_path, monkeypatch):
+    from backend import audio_service
+
+    calls = []
+
+    def metadata(method, video_id):
+        calls.append((method, video_id))
+        return {"videoDetails": {
+            "videoId": video_id, "author": "Singer - Topic", "title": "Original",
+            "lengthSeconds": "215",
+        }}
+
+    async def lookup(query, limit):
+        return [dict(track_id="abcdefghi12", title="Original (Remix)", artist="Singer")]
+
+    monkeypatch.setattr(audio_service, "_ytmusic_call_sync", metadata)
+    monkeypatch.setattr(audio_service, "search_tracks", lookup)
+    with TestClient(create_app(db_path=tmp_path / "import.db")) as client:
+        url = "/api/favorites/import/preview"
+        full = [{"title": f"Song {i}", "artist": "Band", "video_id": f"id{i:09d}"} for i in range(100)]
+        result = client.post(url, json={"user_id": 1, "songs": full})
+        assert [row["track"]["track_id"] for row in result.json()] == [s["video_id"] for s in full]
+        assert calls == []
+        rows = client.post(url, json={"user_id": 1, "songs": [
+            {"video_id": "abc12345_-Z"}, {"artist": "Singer", "title": "Original"},
+        ]}).json()
+        assert calls == [("get_song", "abc12345_-Z")]
+        assert rows[0]["track"]["artist"] == "Singer"
+        assert rows[0]["track"]["duration"] == 215
+        assert rows[1]["status"] == "review"
+
+
+def test_import_requires_signed_user_and_never_overwrites_existing_favorites(tmp_path, monkeypatch):
+    monkeypatch.setattr(api_module, "get_bot_token", lambda: AUTH_BOT_TOKEN)
+    monkeypatch.setattr(api_module, "get_auth_mode", lambda: "auto")
+    headers = {"Authorization": f"tma {_signed_init_data(12)}"}
+    other = {"Authorization": f"tma {_signed_init_data(42)}"}
+    tracks = [{"track_id": f"abcdefghij{i}", "title": f"Song {i}"} for i in range(3)]
+    with TestClient(create_app(db_path=tmp_path / "import.db")) as client:
+        save = "/api/favorites/import"
+        payload = {"user_id": 42, "tracks": tracks}
+        assert client.post(save, json=payload).status_code == 401
+        assert client.post(save + "/preview", json={"user_id": 42, "songs": tracks}).status_code == 401
+        assert client.post(save, json=payload, headers=headers).json() == {"added": 3, "existing": 0}
+        tracks[0]["title"] = "Should not replace"
+        assert client.post(save, json=payload, headers=headers).json() == {"added": 0, "existing": 3}
+        assert client.get("/api/favorites", headers=other).json() == []
+        saved = client.get("/api/favorites", headers=headers).json()
+        assert [t["title"] for t in saved] == ["Song 0", "Song 1", "Song 2"]
+        payload["tracks"] = [dict(tracks[0], track_id="https://example.test/")]
+        assert client.post(save, json=payload, headers=headers).status_code == 422
+        assert client.post(save + "/preview", headers=headers, json={"songs": tracks * 3}).status_code == 422
+
+
 def test_frontend_revisions_follow_live_edits(tmp_path):
     index = tmp_path / "index.html"
     index.write_text(
-        '<link href="./style.css"><script src="./listening.js"></script><script src="./app.js"></script>', encoding="utf-8"
+        '<link href="./style.css"><script src="./listening.js"></script><script src="./import.js"></script><script src="./app.js"></script>', encoding="utf-8"
     )
     (tmp_path / "style.css").write_text("body {}", encoding="utf-8")
     (tmp_path / "listening.js").write_text("track()", encoding="utf-8")
+    (tmp_path / "import.js").write_text("importSongs()", encoding="utf-8")
     (tmp_path / "app.js").write_text("start()", encoding="utf-8")
     app = create_app(db_path=tmp_path / "api.db", frontend_dir=tmp_path)
     with TestClient(app) as client:
         previous = None
-        for edit in (None, "style.css", "listening.js", "app.js", "index.html"):
+        for edit in (None, "style.css", "listening.js", "import.js", "app.js", "index.html"):
             if edit:
                 with (tmp_path / edit).open("a", encoding="utf-8") as file:
                     file.write(" ")
             page = client.get("/app/?v=old")
             assert page.headers["cache-control"] == "no-store"
             assert page.text == client.get("/app/index.html").text
-            paths = re.findall(r'\./assets/([0-9a-f]{16})/(style\.css|listening\.js|app\.js)', page.text)
-            assert [name for _, name in paths] == ["style.css", "listening.js", "app.js"]
+            paths = re.findall(r'\./assets/([0-9a-f]{16})/(style\.css|listening\.js|import\.js|app\.js)', page.text)
+            assert [name for _, name in paths] == ["style.css", "listening.js", "import.js", "app.js"]
             revision = paths[0][0]
             assert all(key == revision for key, _ in paths) and revision != previous
             previous = revision

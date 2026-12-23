@@ -164,6 +164,8 @@
   const favoritesDownloadZip = document.getElementById("favorites-download-zip");
   const libraryList = document.getElementById("library-list");
   const libraryCount = document.getElementById("library-count");
+  const importDialog = document.getElementById("music-import");
+  const importOpen = document.getElementById("import-open");
   const libraryEmpty = document.getElementById("library-empty");
   const libraryViewFavorites = document.getElementById("library-view-favorites");
   const libraryViewPlaylists = document.getElementById("library-view-playlists");
@@ -928,6 +930,10 @@
   }
 
   function handleTelegramBack() {
+    if (importDialog.open) {
+      document.getElementById("import-close").click();
+      return;
+    }
     if (!actionMenu.hidden) {
       closeActions();
       return;
@@ -960,6 +966,7 @@
       return;
     }
     const shouldShow =
+      importDialog.open ||
       !actionMenu.hidden ||
       (playlistCreateModal && !playlistCreateModal.hidden) ||
       (playlistMenu && !playlistMenu.hidden) ||
@@ -3125,6 +3132,7 @@
     });
 
     libraryCount.hidden = name !== "favorites";
+    importOpen.hidden = name !== "favorites";
     if (libraryViewFavorites) {
       libraryViewFavorites.hidden = name !== "favorites";
     }
@@ -6153,7 +6161,7 @@
   collapsePlayer?.addEventListener("click", closePlayer);
 
   document.addEventListener("keydown", (event) => {
-    if (event.key !== "Escape") {
+    if (event.key !== "Escape" || importDialog.open) {
       return;
     }
     if (!actionMenu.hidden) {
@@ -6528,6 +6536,30 @@
   if (fullPlayer) {
     fullPlayer.inert = true;
   }
+
+  setupMusicImport({
+    dialog: importDialog,
+    openButton: importOpen,
+    waitMs,
+    onVisibility: syncBackButton,
+    favorites: () => PlayerState.favorites,
+    request: (path, body, signal) => fetchJson("/api/favorites/import" + path, {
+      method: "POST",
+      headers: apiHeaders({ "Content-Type": "application/json" }),
+      body: JSON.stringify({ user_id: PlayerState.userId, ...body }),
+      retries: 0,
+      timeoutMs: 55000,
+      signal,
+    }),
+    onSaved: () => {
+      favoritesRevision++;
+      libraryFilter = "";
+      searchInput.value = "";
+      syncClearButton();
+      void loadFavorites({ force: true });
+    },
+    notify: showAppToast,
+  });
 
   initTelegram();
   initIcons();
