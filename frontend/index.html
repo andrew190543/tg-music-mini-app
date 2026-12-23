@@ -15,6 +15,8 @@
   <link rel="stylesheet" href="./style.css">
   <script src="https://telegram.org/js/telegram-web-app.js"></script>
   <script src="https://unpkg.com/lucide@0.468.0/dist/umd/lucide.min.js" defer></script>
+  <script src="./listening.js" defer></script>
+  <script src="./import.js" defer></script>
   <script src="./app.js" defer></script>
 </head>
 <body>
@@ -149,7 +151,7 @@
             </span>
           </div>
 
-          <div class="wave-stage" data-vibe="calm">
+          <div class="wave-stage" data-vibe="personal">
             <button type="button" class="wave-summary" id="wave-summary" aria-expanded="true" aria-controls="wave-options" hidden>
               <i data-lucide="audio-waveform" aria-hidden="true"></i>
               <strong id="wave-current"></strong>
@@ -173,24 +175,24 @@
                     type="button"
                     role="tab"
                     aria-selected="true"
-                    data-wave-mode="mood"
+                    data-wave-mode="personal"
                   >
-                    <i data-lucide="sparkles" aria-hidden="true"></i>
-                    <span>По настроению</span>
+                    <i data-lucide="heart-handshake" aria-hidden="true"></i>
+                    <span>По моим трекам</span>
                   </button>
                   <button
                     class="tab"
                     type="button"
                     role="tab"
                     aria-selected="false"
-                    data-wave-mode="personal"
+                    data-wave-mode="mood"
                   >
-                    <i data-lucide="heart-handshake" aria-hidden="true"></i>
-                    <span>По моим трекам</span>
+                    <i data-lucide="sparkles" aria-hidden="true"></i>
+                    <span>По настроению</span>
                   </button>
                 </div>
 
-                <div class="wave-mode-block" id="wave-mode-mood">
+                <div class="wave-mode-block" id="wave-mode-mood" hidden>
                   <div class="wave-chips" id="wave-mood-chips"></div>
                   <button
                     class="button wave-start"
@@ -202,10 +204,10 @@
                   </button>
                 </div>
 
-                <div class="wave-mode-block" id="wave-mode-personal" hidden>
+                <div class="wave-mode-block" id="wave-mode-personal">
                   <p class="wave-note">
-                    Подберём любимых исполнителей и похожую музыку по избранному и плейлистам.
-                    Если коллекция пуста, начнём с популярных треков.
+                    Волна учитывает, что вы дослушиваете, включаете снова и пропускаете.
+                    Избранное и плейлисты тоже помогают подобрать музыку.
                   </p>
                   <button
                     class="button wave-start"
@@ -256,6 +258,9 @@
           <div class="section-heading">
             <h2 class="section-heading__title">Моя музыка</h2>
             <span class="section-heading__meta" id="library-count" aria-live="polite">0 треков</span>
+            <button type="button" class="button button--ghost button--compact" id="import-open">
+              <i data-lucide="import" aria-hidden="true"></i> Импорт
+            </button>
           </div>
 
           <div class="tabs library-switch" role="tablist" aria-label="Разделы библиотеки">
@@ -769,6 +774,36 @@
         </div>
       </form>
     </section>
+    <dialog class="music-import" id="music-import" aria-labelledby="import-title">
+      <header>
+        <h2 id="import-title">Импорт в избранное</h2>
+        <button type="button" class="icon-button" id="import-close" aria-label="Закрыть" autofocus>
+          <i data-lucide="x" aria-hidden="true"></i>
+        </button>
+      </header>
+      <div id="import-source">
+        <p>Перенесите треки из Spotify, Яндекс Музыки или YouTube Music.</p>
+        <details>
+          <summary>Какой файл выбрать?</summary>
+          <p>Spotify — YourLibrary.json или CSV плейлиста. Яндекс Музыка — список с исполнителями и названиями. YouTube Music — CSV из Google Архиватора. Сначала распакуйте ZIP.</p>
+        </details>
+        <input type="file" id="import-file" accept=".csv,.tsv,.txt,.json" hidden>
+        <button class="button button--ghost" id="import-pick" type="button">
+          <i data-lucide="file-up" aria-hidden="true"></i>
+          <span id="import-filename">Выбрать CSV, JSON или TXT</span>
+        </button>
+        <label for="import-text">Или вставьте по одной песне на строку</label>
+        <textarea id="import-text" rows="4" spellcheck="false" placeholder="Кино — Группа крови&#10;Daft Punk — Instant Crush"></textarea>
+        <p>Можно вставить и ссылки на треки YouTube Music. Перед добавлением мы покажем совпадения.</p>
+      </div>
+      <p id="import-status" role="status"></p>
+      <div id="import-results" hidden></div>
+      <footer>
+        <button class="button button--ghost" id="import-back" type="button" hidden>Назад</button>
+        <button class="button" id="import-run" type="button">Найти треки</button>
+        <button class="button" id="import-save" type="button" hidden>Добавить</button>
+      </footer>
+    </dialog>
     <div class="app-toast" id="app-toast" role="status" aria-live="polite" hidden></div>
   </div>
 </body>

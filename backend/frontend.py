@@ -2,6 +2,7 @@
 
 import asyncio
 import hashlib
+from collections.abc import Callable
 from functools import lru_cache
 from pathlib import Path
 
@@ -12,12 +13,12 @@ from starlette.types import Scope
 from config import BASE_DIR
 
 FRONTEND_DIR = BASE_DIR / "frontend"
-ASSETS = ("style.css", "app.js")
+ASSETS = ("style.css", "listening.js", "import.js", "app.js")
 
 
 @lru_cache(maxsize=4)
 def _read_frontend(directory: Path, _file_stats: tuple) -> tuple[str, str]:
-    """Read the three files once per edit, not once per chat menu refresh."""
+    """Read frontend files once per edit across chat menu refreshes."""
     index = (directory / "index.html").read_bytes()
     digest = hashlib.sha256()
     digest.update(index)
@@ -38,9 +39,21 @@ def load_frontend(directory: Path = FRONTEND_DIR) -> tuple[str, str]:
 class FrontendFiles(StaticFiles):
     """Refresh the entry page and keep old direct asset links working."""
 
+    def __init__(self, directory: Path, *, auth_required: Callable[[], bool]) -> None:
+        super().__init__(directory=directory, html=True)
+        self.auth_required = auth_required
+
+    def _index_page(self) -> str:
+        _, page = load_frontend(Path(self.directory))
+        if self.auth_required():
+            return page.replace(
+                "<head>", '<head>\n  <meta name="telegram-auth-required" content="1">', 1
+            )
+        return page
+
     async def get_response(self, path: str, scope: Scope) -> Response:
         if path in (".", "index.html") and scope["method"] in ("GET", "HEAD"):
-            _, page = await asyncio.to_thread(load_frontend, Path(self.directory))
+            page = await asyncio.to_thread(self._index_page)
             return HTMLResponse(page, headers={"Cache-Control": "no-store"})
 
         parts = Path(path).parts

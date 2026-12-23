@@ -1,4 +1,4 @@
-"""Async SQLite repository for user favorites, search history and playlists."""
+"""Async SQLite repository for the music library, searches and listening history."""
 
 from __future__ import annotations
 
@@ -9,7 +9,11 @@ from typing import Any
 
 import aiosqlite
 
-MAX_SEARCH_HISTORY = 10
+from .listening import is_completed, is_early_skip
+
+MAX_SEARCH_HISTORY = 4
+MAX_RECENT_PLAYS = 300
+MAX_WAVE_RECOMMENDATIONS = 1000
 MAX_PLAYLIST_TITLE = 60
 
 SCHEMA = """
@@ -64,6 +68,38 @@ CREATE TABLE IF NOT EXISTS playlist_tracks (
 
 CREATE INDEX IF NOT EXISTS idx_playlist_tracks_order
     ON playlist_tracks (playlist_id, position ASC);
+
+CREATE TABLE IF NOT EXISTS listening_history (
+    id INTEGER PRIMARY KEY,
+    user_id INTEGER NOT NULL,
+    play_id TEXT NOT NULL,
+    track_id TEXT NOT NULL,
+    title TEXT NOT NULL,
+    artist TEXT NOT NULL,
+    duration INTEGER NOT NULL,
+    listened INTEGER NOT NULL,
+    skipped INTEGER NOT NULL,
+    from_search INTEGER NOT NULL,
+    UNIQUE (user_id, play_id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_recent_plays
+    ON listening_history (user_id, id DESC);
+
+CREATE TABLE IF NOT EXISTS wave_recommendations (
+    id INTEGER PRIMARY KEY,
+    user_id INTEGER NOT NULL,
+    wave_id TEXT NOT NULL,
+    track_id TEXT NOT NULL,
+    variant TEXT NOT NULL CHECK (variant IN ('favorites', 'personal')),
+    play_id TEXT,
+    early_skip INTEGER NOT NULL DEFAULT 0,
+    completed INTEGER NOT NULL DEFAULT 0,
+    saved INTEGER NOT NULL DEFAULT 0,
+    UNIQUE (user_id, wave_id, track_id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_wave_recent ON wave_recommendations (user_id, id DESC);
 """
 
 
@@ -109,6 +145,19 @@ class Database:
             await self._conn.execute("PRAGMA journal_mode=WAL;")
             await self._conn.execute("PRAGMA foreign_keys=ON;")
             await self._conn.executescript(SCHEMA)
+            # Trim histories saved with the previous limit, including inactive users.
+            await self._conn.execute(
+                """
+                DELETE FROM search_history WHERE rowid IN (
+                    SELECT rowid FROM (
+                        SELECT rowid, ROW_NUMBER() OVER (
+                            PARTITION BY user_id ORDER BY searched_at DESC, rowid DESC
+                        ) AS position FROM search_history
+                    ) WHERE position > ?
+                );
+                """,
+                (MAX_SEARCH_HISTORY,),
+            )
             await self._conn.commit()
 
     async def close(self) -> None:
@@ -159,8 +208,30 @@ class Database:
                 """,
                 (int(user_id), track_id, title, artist, duration, thumbnail, url),
             )
+            if not existed:
+                await self._mark_wave_save(user_id, track)
             await self.connection.commit()
             return not existed
+
+    async def import_favorites(self, user_id: int, tracks: list[dict[str, Any]]) -> int:
+        """Insert a confirmed batch without changing existing likes or wave metrics."""
+        async with self._lock:
+            try:
+                # Favorites are read newest first, including ties on added_at.
+                async with self.connection.executemany(
+                    """
+                    INSERT INTO favorites (user_id, track_id, title, artist, duration, thumbnail, url)
+                    VALUES (:user_id, :track_id, :title, :artist, :duration, :thumbnail, :url)
+                    ON CONFLICT(user_id, track_id) DO NOTHING;
+                    """,
+                    [{**track, "user_id": user_id} for track in reversed(tracks)],
+                ) as cursor:
+                    added = cursor.rowcount
+                await self.connection.commit()
+                return added
+            except BaseException:
+                await self.connection.rollback()
+                raise
 
     async def remove_favorite(self, user_id: int, track_id: str) -> bool:
         cleaned_id = str(track_id or "").strip()
@@ -192,18 +263,134 @@ class Database:
             await cursor.close()
             return [dict(row) for row in rows]
 
+    async def wave_variant(self, user_id: int, wave_id: str) -> str | None:
+        async with self.connection.execute(
+            "SELECT variant FROM wave_recommendations WHERE user_id = ? AND wave_id = ? LIMIT 1",
+            (user_id, wave_id),
+        ) as cursor:
+            row = await cursor.fetchone()
+            return row[0] if row else None
+
+    async def register_wave(
+        self, user_id: int, wave_id: str, variant: str, tracks: list[dict[str, Any]]
+    ) -> None:
+        """Bound the experiment separately so loading pages cannot evict play history."""
+        async with self._lock:
+            await self.connection.executemany(
+                """
+                INSERT INTO wave_recommendations (user_id, wave_id, track_id, variant)
+                VALUES (?, ?, ?, ?) ON CONFLICT(user_id, wave_id, track_id) DO NOTHING;
+                """,
+                [(user_id, wave_id, track["track_id"], variant) for track in tracks],
+            )
+            await self.connection.execute(
+                """
+                DELETE FROM wave_recommendations WHERE user_id = ? AND id <= (
+                    SELECT id FROM wave_recommendations WHERE user_id = ?
+                    ORDER BY id DESC LIMIT 1 OFFSET ?
+                );
+                """,
+                (user_id, user_id, MAX_WAVE_RECOMMENDATIONS),
+            )
+            await self.connection.commit()
+
+    async def _mark_wave_save(self, user_id: int, track: dict[str, Any]) -> None:
+        if track.get("wave_id"):
+            await self.connection.execute(
+                """UPDATE wave_recommendations SET saved = 1
+                   WHERE user_id = ? AND wave_id = ? AND track_id = ?""",
+                (user_id, track["wave_id"], track["track_id"]),
+            )
+
+    async def record_play(self, user_id: int, play: dict[str, Any]) -> None:
+        """One row per playback, even if progress reports arrive out of order."""
+        meaningful = play["skipped"] or play["listened"] * 2 >= play["duration"]
+        wave_id = play.get("wave_id")
+        if not meaningful and not wave_id:
+            return
+        async with self._lock:
+            if wave_id:
+                # Attribute only the first actual playback of each recommendation.
+                await self.connection.execute(
+                    """
+                    UPDATE wave_recommendations
+                    SET play_id = :play_id,
+                        early_skip = MAX(early_skip, :early_skip),
+                        completed = MAX(completed, :completed)
+                    WHERE user_id = :user_id AND wave_id = :wave_id AND track_id = :track_id
+                      AND (play_id IS NULL OR play_id = :play_id);
+                    """,
+                    {
+                        **play,
+                        "user_id": user_id,
+                        "early_skip": is_early_skip(play),
+                        "completed": is_completed(play),
+                    },
+                )
+                if not meaningful:
+                    await self.connection.commit()
+                    return
+            await self.connection.execute(
+                """
+                INSERT INTO listening_history
+                    (user_id, play_id, track_id, title, artist, duration,
+                     listened, skipped, from_search)
+                VALUES (:user_id, :play_id, :track_id, :title, :artist, :duration,
+                        :listened, :skipped, :from_search)
+                ON CONFLICT(user_id, play_id) DO UPDATE SET
+                    listened = excluded.listened,
+                    duration = excluded.duration,
+                    skipped = excluded.skipped
+                WHERE excluded.track_id = listening_history.track_id
+                  AND excluded.listened > listening_history.listened;
+                """,
+                {**play, "user_id": user_id},
+            )
+            await self.connection.execute(
+                """
+                DELETE FROM listening_history
+                WHERE user_id = ? AND id <= (
+                    SELECT id FROM listening_history
+                    WHERE user_id = ? ORDER BY id DESC LIMIT 1 OFFSET ?
+                );
+                """,
+                (user_id, user_id, MAX_RECENT_PLAYS),
+            )
+            await self.connection.commit()
+
+    async def recent_plays(self, user_id: int) -> list[dict[str, Any]]:
+        async with self.connection.execute(
+            """
+            SELECT track_id, title, artist, duration, listened, skipped, from_search
+            FROM listening_history WHERE user_id = ? ORDER BY id DESC LIMIT ?;
+            """,
+            (user_id, MAX_RECENT_PLAYS),
+        ) as cursor:
+            return [dict(row) for row in await cursor.fetchall()]
+
+    async def playlist_seeds(self, user_id: int) -> list[dict[str, Any]]:
+        """Read a user's recent playlist additions without one query per playlist."""
+        async with self.connection.execute(
+            """
+            SELECT t.track_id, t.title, t.artist, t.duration
+            FROM playlist_tracks AS t JOIN playlists AS p ON p.id = t.playlist_id
+            WHERE p.user_id = ? ORDER BY t.added_at DESC, t.rowid DESC LIMIT ?;
+            """,
+            (user_id, MAX_RECENT_PLAYS),
+        ) as cursor:
+            return [dict(row) for row in await cursor.fetchall()]
+
     async def add_search_history(self, user_id: int, query: str) -> None:
         cleaned = _normalize_query(query)
         if not cleaned:
             return
 
         async with self._lock:
+            # Refresh rowid too, so repeats within the same second sort first.
             await self.connection.execute(
                 """
-                INSERT INTO search_history (user_id, query, searched_at)
-                VALUES (?, ?, CURRENT_TIMESTAMP)
-                ON CONFLICT(user_id, query) DO UPDATE SET
-                    searched_at = CURRENT_TIMESTAMP;
+                INSERT OR REPLACE INTO search_history (user_id, query)
+                VALUES (?, ?);
                 """,
                 (int(user_id), cleaned),
             )
@@ -435,6 +622,7 @@ class Database:
                     url,
                 ),
             )
+            await self._mark_wave_save(user_id, track)
             await self.connection.commit()
             return True
 

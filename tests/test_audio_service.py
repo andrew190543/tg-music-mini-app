@@ -14,6 +14,7 @@ def _clear_service_state() -> None:
     audio_service._stream_client_proxy = None
     audio_service._stream_client_loop = None
     audio_service._stream_info_cache.clear()
+    audio_service._stream_access_cache.clear()
     audio_service._deezer_to_yt_cache.clear()
     audio_service._mood_categories_cache.clear()
     audio_service._mood_playlist_ids_cache.clear()
@@ -378,6 +379,79 @@ async def test_search_tracks_uses_ytmusic_primarily_and_falls_back_to_deezer(
     assert "1000x1000" in dz_results[0]["thumbnail"]
 
 
+@pytest.mark.parametrize(
+    ("raw", "count"),
+    [
+        ("1.9B", 1_900_000_000), ("4,2 млн просмотров", 4_200_000),
+        ("1\xa0234\xa0567", 1_234_567), ("2.7K views", 2_700),
+        ("3,201", 3_201), (0, 0), (False, None), ("unknown", None), (None, None),
+    ],
+)
+def test_search_reads_view_counts(raw, count):
+    assert audio_service._parse_search_count(raw) == count
+
+
+async def test_artist_search_sorts_collaborations_before_limit_and_keeps_unknowns(monkeypatch):
+    calls = []
+
+    def fake_search(method, query, filter, limit):
+        calls.append(filter)
+        return [
+            {"videoId": tid, "artists": [{"name": a} for a in artists],
+             "title": title, "views": views, "duration_seconds": 200}
+            for tid, artists, title, views in [
+                ("low", ["Кино"], "Альбом", "99K"),
+                ("other", ["Другой"], "Кино", "8B"),
+                ("no-count", ["Кино"], "Новинка", None),
+                ("mid", ["Кино"], "Рассвет", "2,3 млн"),
+                ("hit", ["Гость", "Кино"], "Ночь", "123M"),
+            ]
+        ]
+
+    monkeypatch.setattr(audio_service, "_ytmusic_call_sync", fake_search)
+    top = await audio_service.search_tracks("кино", limit=2)
+    assert [t["view_count"] for t in top] == [123_000_000, 2_300_000]
+    all_tracks = await audio_service.search_tracks("КИНО", limit=5)
+    assert [t["track_id"] for t in all_tracks] == ["hit", "mid", "low", "no-count", "other"]
+    assert calls == ["songs", "songs"]
+
+
+async def test_fallback_search_uses_public_views_or_deezer_rank(monkeypatch):
+    entries = [
+        {"id": "small", "artist": "Nova", "title": "First", "duration": 200, "view_count": 45},
+        {"id": "large", "artist": "Nova", "title": "Second", "duration": 200, "view_count": 900},
+    ]
+    monkeypatch.setattr(
+        audio_service.yt_dlp, "YoutubeDL", lambda params: FakeYDL(params, {}, {"entries": entries})
+    )
+    results = audio_service._search_yt_tracks_sync("Nova", 1)
+    assert results[0]["track_id"] == "large"
+
+    async def fake_deezer(*args, **kwargs):
+        return {"data": [
+            {"id": i, "artist": {"name": "Nova"}, "title": str(i), "rank": rank}
+            for i, rank in ((1, 200), (2, 900))
+        ]}
+
+    monkeypatch.setattr(audio_service, "_deezer_get_json", fake_deezer)
+    results = await audio_service._deezer_search_tracks("Nova", 1)
+    assert results[0]["track_id"] == "deezer:2"
+    assert "view_count" not in results[0]
+
+
+def test_popularity_does_not_override_requested_song_or_version():
+    original = {"artist": "Nova", "title": "Light", "view_count": 700}
+    lesser = {**original, "view_count": 55}
+    hit = {"artist": "Nova", "title": "Morning", "view_count": 10_000_000}
+    remix = {"artist": "Nova", "title": "Light (Remix)", "view_count": 500_000}
+    tracks = [hit, remix, lesser, original]
+    assert audio_service._rank_search_tracks(tracks, "Nova Light")[:2] == [original, lesser]
+    assert audio_service._rank_search_tracks(tracks, "Nova Light remix")[0] == remix
+    upload = {"artist": "The Show", "title": "The Band - Lights", "view_count": 200_000}
+    song = {"artist": "The Band", "title": "Lights", "view_count": 200}
+    assert audio_service._rank_search_tracks([upload, song], "The Band Ligts")[0] == song
+
+
 @pytest.mark.parametrize("query", ["Nova Lights", "Lights Nova", "Nova — Lights"])
 def test_search_prioritizes_credits_and_keeps_all_results(query):
     tracks = [
@@ -419,6 +493,14 @@ def test_search_prefers_exact_song_over_a_title_mentioning_the_query():
         [description, other, original], "The Weeknd Blinding Lights"
     )
     assert ranked == [original, other, description]
+
+
+@pytest.mark.parametrize("query", ["Mira Blue Sky", "Blue Sky Mira", "Mira Blue Sky prod. by Jay"])
+def test_search_prefers_artist_upload_over_reupload_with_shorter_title(query):
+    reupload = {"artist": "Fan", "title": "Mira - Blue Sky"}
+    original = {"artist": "Mira Music", "title": "Mira – Blue Sky (prod. by Jay)"}
+    ranked = audio_service._rank_search_tracks([reupload, original], query)
+    assert ranked == [original, reupload]
 
 
 async def test_search_includes_all_versions_and_low_similarity_songs(monkeypatch):
@@ -478,6 +560,87 @@ async def test_search_finds_full_title_in_videos_before_song_remix(monkeypatch, 
         assert ids[1] == "kase-U51HE8"
         assert ids.index("same-name") < ids.index("hcObaN75A6U")
         assert "unrelated-video" not in ids
+
+
+@pytest.mark.parametrize(
+    ("artist", "title", "query"),
+    [
+        ("FACE", "Антидепрессант (prod. by Vessels)", "Face антидепрессант"),
+        ("Луна", "Огонёк [прод. Свет]", "огонек луна"),
+        ("Mira", "Silver Skies (Produced by Jay)", "Mira Silver Skies"),
+        ("Nova", "New Horizons (Official Audio)", "Nova Horizons"),
+        ("Nova", "New Horizons", "Horizons Nova New"),
+        ("Луна", "Невесомость", "луна невисомость"),
+        ("Mira", "Daydreaming", "Mira daydr"),
+    ],
+)
+async def test_search_finds_recordings_without_copying_video_titles(
+    monkeypatch, artist, title, query
+):
+    def item(track_id, channel, name):
+        return {
+            "videoId": track_id,
+            "title": name,
+            "artists": [{"name": channel}],
+            "duration_seconds": 200,
+        }
+
+    recording = f"{artist} – {title}"
+
+    def fake_search(method, query, filter, limit):
+        if filter == "songs":
+            return [
+                item("remix", artist, f"{title} (Remix)"),
+                item("other", artist, "Morning"),
+            ]
+        return [
+            item("original", f"{artist} Music", recording),
+            item("clip", artist, "Unrelated"),
+            item("cover", "Other", f"{recording} (Cover)"),
+        ]
+
+    monkeypatch.setattr(audio_service, "_ytmusic_call_sync", fake_search)
+    results = await audio_service.search_tracks(query, limit=10)
+    assert results[0]["track_id"] == "original"
+    assert results[0]["title"] == recording
+    ids = {track["track_id"] for track in results}
+    assert {"remix", "other"} <= ids
+    assert "clip" not in ids
+
+
+@pytest.mark.parametrize(
+    ("query", "expected"),
+    [
+        ("Southern Sky", ["catalog", "recording", "remix"]),
+        ("Nova Southern Sky", ["catalog", "remix"]),
+    ],
+)
+async def test_search_distinguishes_same_title_by_different_artists(
+    monkeypatch, query, expected
+):
+    def item(track_id, artist, title):
+        return {
+            "videoId": track_id,
+            "title": title,
+            "artists": [{"name": artist}],
+            "duration_seconds": 200,
+        }
+
+    calls = []
+
+    def fake_search(method, query, filter, limit):
+        calls.append(filter)
+        if filter == "songs":
+            return [
+                item("remix", "Atlas", "Southern Sky (Remix)"),
+                item("catalog", "Nova", "Southern Sky"),
+            ]
+        return [item("recording", "Atlas", "Southern Sky")]
+
+    monkeypatch.setattr(audio_service, "_ytmusic_call_sync", fake_search)
+    results = await audio_service.search_tracks(query)
+    assert [t["track_id"] for t in results] == expected
+    assert calls == (["songs", "videos"] if "recording" in expected else ["songs"])
 
 
 @pytest.mark.parametrize("unavailable", [False, True])
@@ -628,6 +791,39 @@ async def test_get_audio_stream_url_raises_without_direct_url(monkeypatch):
 
     with pytest.raises(ValueError, match="track_id"):
         await audio_service.get_audio_stream_url("   ")
+
+
+@pytest.mark.parametrize("age, expected", [(18, True), (None, False)])
+async def test_youtube_restriction_cached_per_track_until_refresh(monkeypatch, age, expected):
+    calls = []
+
+    def extract(url, params):
+        calls.append(url)
+        if url.endswith("blocked") and len(calls) == 1:
+            return {"availability": "needs_auth", "age_limit": age, "formats": []}
+        return {"url": "https://cdn.example/track.m4a"}
+
+    monkeypatch.setattr(audio_service, "_ydl_extract_info", extract)
+    for _ in range(2):
+        with pytest.raises(audio_service.YouTubeAccessError) as err:
+            await audio_service.get_audio_stream_url("blocked")
+        assert err.value.age_restricted is expected
+    assert len(calls) == 1
+    assert await audio_service.get_audio_stream_url("public") == "https://cdn.example/track.m4a"
+    refreshed, cached = await audio_service._resolve_stream_info("blocked", force_refresh=True)
+    assert not cached and refreshed.url == "https://cdn.example/track.m4a"
+    assert len(calls) == 3
+
+
+async def test_no_negative_cache_for_missing_formats_or_playable_age_label(monkeypatch):
+    answers = iter([
+        {"formats": [], "availability": "public"},
+        {"age_limit": 18, "url": "https://cdn.example/track.m4a"},
+    ])
+    monkeypatch.setattr(audio_service, "_ydl_extract_info", lambda *_: next(answers))
+    with pytest.raises(audio_service.AudioServiceError, match="прямой URL"):
+        await audio_service.get_audio_stream_url("retry")
+    assert await audio_service.get_audio_stream_url("retry") == "https://cdn.example/track.m4a"
 
 
 async def test_get_cached_audio_file_downloads_once(tmp_path, monkeypatch):
@@ -1538,93 +1734,48 @@ def _make_wave_cand(
     }
 
 
-def test_wave_balancing_prevents_country_snowball_and_respects_user_niche():
-    # Heavily skewed batch: 10 Maghreb rap + 10 Korean ballads + 10 RU + 10 INTL
-    candidates = []
-    for i in range(10):
-        candidates.append(
-            _make_wave_cand(
-                f"ar_{i}",
-                f"Casablanca Drip {i}",
-                ["ElGrandeToto", "Didine Canon 16", "A.L.A", "7ARI"][i % 4],
-                source_id="seed_ar",
-                score=10.0,
-            )
-        )
-        candidates.append(
-            _make_wave_cand(
-                f"ko_{i}",
-                f"겨울 발라드 {i}" if i % 2 == 0 else f"Seoul Sad Ballad {i}",
-                ["Sung Si Kyung", "Kim Na-young", "DAVICHI", "V.O.S"][i % 4],
-                source_id="seed_ko",
-                score=9.5,
-            )
-        )
-        candidates.append(
-            _make_wave_cand(
-                f"ru_{i}",
-                f"Ночной город {i}",
-                f"Русский Артист {i}",
-                source_id=f"seed_ru_{i % 3}",
-                score=5.0,
-            )
-        )
-        candidates.append(
-            _make_wave_cand(
-                f"intl_{i}",
-                f"Midnight Drive {i}",
-                f"Global Artist {i}",
-                source_id=f"seed_intl_{i % 3}",
-                score=5.0,
-            )
-        )
-
-    balanced = audio_service._select_balanced_wave(
-        candidates, limit=18, vibe="energetic"
-    )
-    assert len(balanced) == 18
-
-    regions = [
-        audio_service._classify_track_region(t["title"], t["artist"])
-        for t in balanced
+@pytest.mark.parametrize("title", ["겨울 발라드", "Мелодия", "Night Life", "حبيبي"])
+def test_wave_uses_scores_without_regional_quotas(title):
+    candidates = [
+        _make_wave_cand(f"favorite_{i}", f"{title} {i}", f"Band {i}", score=5.0)
+        for i in range(10)
+    ] + [
+        _make_wave_cand(f"other_{i}", f"Ещё песня {i}", f"Другой артист {i}")
+        for i in range(10)
     ]
-    ru_count = sum(1 for r in regions if r == "ru")
-    intl_count = sum(1 for r in regions if r == "intl")
-    niche_count = sum(1 for r in regions if r.startswith("niche:"))
 
-    # RU should hold substantial share (target ~45-60%), INTL healthy, niche capped <= 2.
-    assert ru_count >= 7
-    assert intl_count >= 5
-    assert niche_count <= 2
+    tracks = audio_service._select_balanced_wave(candidates, limit=8)
+    assert len(tracks) == 8
+    assert all(track["track_id"].startswith("favorite_") for track in tracks)
 
-    # Same artist must never repeat consecutively in interleaved output.
-    for prev, nxt in zip(balanced, balanced[1:]):
-        assert prev["artist"] != nxt["artist"]
 
-    # If the user's favorites match the Korean niche, allow more Korean tracks.
-    ko_favorites = [
-        {
-            "track_id": "fav_k1",
-            "title": "첫눈처럼",
-            "artist": "Kim Na-young",
-            "duration": 210,
-        },
-        {
-            "track_id": "fav_k2",
-            "title": "모든 날",
-            "artist": "Sung Si Kyung",
-            "duration": 220,
-        },
+def test_wave_excludes_labelled_tribute_recordings_without_hiding_original_titles():
+    candidates = [
+        _make_wave_cand("copy", "Instant Crush Originally Performed By Daft Punk", "New Tribute Kings"),
+        _make_wave_cand("original", "Instant Crush (feat. Julian Casablancas)", "Daft Punk"),
+        _make_wave_cand("song", "Tribute", "Tenacious D"),
     ]
-    ko_aware = audio_service._select_balanced_wave(
-        candidates, limit=18, vibe="sad", favorites=ko_favorites
-    )
-    ko_in_wave = sum(
-        1
-        for t in ko_aware
-        if audio_service._classify_track_region(t["title"], t["artist"]) == "niche:ko"
-    )
-    assert ko_in_wave >= 3
+    tracks = audio_service._select_balanced_wave(candidates, limit=3)
+    assert {t["track_id"] for t in tracks} == {"original", "song"}
+
+
+def test_weighted_seeds_prefer_replays_and_ignore_negative_signals():
+    tracks = [
+        {"track_id": "skip", "artist": "X", "title": "Bad", "taste_score": -4},
+        {"track_id": "once", "artist": "A", "title": "Good", "taste_score": 4},
+        {"track_id": "repeat", "artist": "B", "title": "Great", "taste_score": 12},
+    ]
+    seeds = audio_service._select_weighted_favorite_seeds(tracks)
+    assert [s["track_id"] for s in seeds] == ["repeat", "once"]
+
+
+def test_wave_separates_repeated_artists_across_sources():
+    candidates = [
+        _make_wave_cand(str(i), f"Music {i}", artist, score=10 - i)
+        for i, artist in enumerate(["A", "B", "B", "A", "A"])
+    ]
+    tracks = audio_service._select_balanced_wave(candidates, limit=5)
+    assert [t["artist"] for t in tracks] == ["A", "B", "A", "B"]
 
 
 def test_mood_filters_aggressive_and_calm_solo_piano():
@@ -1850,6 +2001,39 @@ async def test_get_trending_page_deep_pool_over_100_disjoint(monkeypatch):
     assert len(set(ids)) == len(ids)
     repeated = await audio_service.get_trending_page(offset=0, limit=20)
     assert repeated["items"] == page1["items"]
+
+
+async def test_rotated_chart_keeps_its_prefix_when_expanded_and_recovers_from_disk(monkeypatch):
+    chart = [
+        {"track_id": f"id_{i}", "artist": f"Artist {i}", "title": f"Song {i}"}
+        for i in range(300)
+    ]
+    calls = []
+
+    async def fetch(limit):
+        calls.append(limit)
+        return chart[:limit]
+
+    monkeypatch.setattr(audio_service, "_fetch_popular_tracks", fetch)
+    recent = [t["track_id"] for t in chart[:20]]
+
+    async def page(offset):
+        result = await audio_service.get_trending_page(offset, 20, rotation=34, recent=recent)
+        return [t["track_id"] for t in result["items"]]
+
+    first = await page(0)
+    assert len(first) == 20 and set(first).isdisjoint(recent)
+    seen = first.copy()
+    for offset in range(20, 300, 20):
+        seen.extend(await page(offset))
+    assert len(seen) == len(set(seen)) == 300
+    assert await page(0) == first
+    assert calls == [120, 300]
+
+    # Simulate a restart with only the on-disk snapshot and no chart provider.
+    chart.clear()
+    audio_service.TRENDING_DEEP_CACHE["tracks"] = []
+    assert await page(0) == first
 
 
 async def test_prepare_downloadable_audio_skips_ffmpeg_for_m4a_and_mp3(

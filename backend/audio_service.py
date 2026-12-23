@@ -148,6 +148,17 @@ class AudioServiceError(RuntimeError):
     """Raised when the audio service cannot search, resolve, or stream audio."""
 
 
+class YouTubeAccessError(AudioServiceError):
+    """YouTube explicitly requires sign-in for this recording."""
+
+    def __init__(self, *, age_restricted: bool):
+        self.age_restricted = age_restricted
+        super().__init__(
+            "YouTube требует подтверждения возраста"
+            if age_restricted else "YouTube требует входа в аккаунт"
+        )
+
+
 class _TTLLRUCache(Generic[_K, _V]):
     """Thread-safe bounded LRU cache with optional per-entry TTL."""
 
@@ -794,6 +805,10 @@ _stream_info_cache: _TTLLRUCache[str, ResolvedStreamInfo] = _TTLLRUCache(
     maxsize=_STREAM_INFO_CACHE_MAX_ITEMS,
     ttl=_STREAM_INFO_CACHE_TTL_SECONDS,
 )
+# Only cache explicit access restrictions. Network and extraction errors can be transient.
+_stream_access_cache: _TTLLRUCache[str, bool] = _TTLLRUCache(
+    maxsize=_STREAM_INFO_CACHE_MAX_ITEMS, ttl=5 * 60
+)
 _stream_resolve_lock = threading.Lock()
 _stream_resolve_inflight: dict[
     tuple[str, bool], asyncio.Task[ResolvedStreamInfo]
@@ -1278,6 +1293,7 @@ async def _get_stream_client() -> httpx.AsyncClient:
                 if old_client is not None:
                     if previous_proxy != actual_proxy:
                         _stream_info_cache.clear()
+                        _stream_access_cache.clear()
                         logger.info(
                             "HTTP-клиент пересоздан с новым прокси (%s); "
                             "кэш прямых ссылок очищен",
@@ -2460,6 +2476,38 @@ def _best_thumbnail(entry: Mapping[str, Any]) -> str:
     return _normalize_thumbnail_url(best_url)
 
 
+_COUNT_SCALES = {
+    "k": 1_000, "тыс": 1_000,
+    "m": 1_000_000, "млн": 1_000_000,
+    "b": 1_000_000_000, "млрд": 1_000_000_000,
+}
+
+
+def _parse_search_count(value: Any) -> int | None:
+    """Read full and compact counters, including '1.9B' and '7,4 млн'."""
+    if isinstance(value, int) and not isinstance(value, bool):
+        return value if value >= 0 else None
+    if not isinstance(value, str):
+        return None
+    text = re.sub(r"\s+", "", value.lower())
+    text = re.sub(r"(?:views?|plays?|просмотр(?:ов|а)?|прослушивани[йяе])$", "", text)
+    if re.fullmatch(r"\d{1,15}|\d{1,3}(?:[.,]\d{3}){1,4}", text):
+        return int(text.replace(",", "").replace(".", ""))
+    match = re.fullmatch(r"(\d{1,6}(?:[.,]\d{1,3})?)([kmb]|тыс|млн|млрд)\.?", text)
+    if not match:
+        return None
+    return round(float(match[1].replace(",", ".")) * _COUNT_SCALES[match[2]])
+
+
+def _search_counts(item: Mapping[str, Any]) -> dict[str, int]:
+    for key in ("view_count", "views", "viewCount", "plays", "playCount"):
+        if key in item:
+            count = _parse_search_count(item[key])
+            if count is not None:
+                return {"view_count": count}
+    return {}
+
+
 def _ytmusic_item_to_track(
     item: Mapping[str, Any],
     *,
@@ -2501,6 +2549,7 @@ def _ytmusic_item_to_track(
         "artist": artist,
         "duration": duration,
         "thumbnail": _best_thumbnail(item),
+        **(_search_counts(item) if for_search else {}),
     }
 
 
@@ -2538,13 +2587,19 @@ def _deezer_item_to_track(
     duration = _coerce_duration(item.get("duration"))
     if duration > 0 and not (min_seconds <= duration <= max_seconds):
         return None
-    return {
+    track = {
         "track_id": f"deezer:{deezer_id}",
         "title": title,
         "artist": artist,
         "duration": duration or 180,
         "thumbnail": thumbnail,
     }
+    if for_search:
+        # Deezer's rank is relative popularity, not a play count.
+        rank = _parse_search_count(item.get("rank"))
+        if rank is not None:
+            track["popularity_rank"] = rank
+    return track
 
 
 def _refine_search_query(query: str) -> str:
@@ -2663,6 +2718,11 @@ _SEARCH_FEAT_RE = re.compile(
     r"|\s+(?:feat(?:uring)?|ft)\.?\s+.+$",
     re.IGNORECASE,
 )
+_SEARCH_PRODUCER_RE = re.compile(
+    r"[\[(]\s*(?:prod(?:uced)?\b|прод\b|бит\s+от\b)[^\])]*[\])]"
+    r"|\s+(?:prod(?:uced)?\.?\s+by|прод\.)\s+.+$",
+    re.IGNORECASE,
+)
 _SEARCH_KARAOKE_ARTIST_RE = re.compile(r"\b(?:karaoke|караоке)\b", re.IGNORECASE)
 
 
@@ -2727,7 +2787,7 @@ def _token_overlap_score(
                 ratio = min(len(q_tok), len(c_tok)) / float(
                     max(len(q_tok), len(c_tok))
                 )
-                if ratio >= 0.6:
+                if ratio >= 0.6 or (len(q_tok) >= 4 and c_tok.startswith(q_tok)):
                     best_partial = max(best_partial, 0.75 * ratio)
                     continue
             if abs(len(q_tok) - len(c_tok)) <= 2:
@@ -2739,9 +2799,18 @@ def _token_overlap_score(
     return score / float(len(query_tokens))
 
 
-def _title_without_artist(title: str) -> str:
-    """yt-dlp and video titles can include an 'Artist - Title' prefix."""
-    return re.split(r"\s+[-–—]\s+", title, maxsplit=1)[-1]
+def _search_title_forms(title: str) -> tuple[str, set[str]]:
+    """Keep the supplied title searchable alongside the song without credits."""
+    parts = re.split(r"\s+[-–—]\s+", _SEARCH_PRODUCER_RE.sub(" ", title), maxsplit=1)
+    names = [_normalize_search_text(_main_search_title(part)) for part in parts]
+    main = " ".join(names).strip()
+    forms = {_normalize_search_text(title), main, names[-1]}
+    if len(names) == 2:
+        # A video's uploader often differs from the performer in its title.
+        artist, song = names
+        forms.add(f"{song} {artist}".strip())
+    forms.discard("")
+    return main, forms
 
 
 def _score_search_track(
@@ -2750,7 +2819,6 @@ def _score_search_track(
     query_norm: str,
     query_tokens: list[str],
     query_variants: set[str],
-    provider_index: int,
 ) -> float:
     raw_title = str(track.get("title") or "").strip()
     raw_artist = str(track.get("artist") or "").strip()
@@ -2762,13 +2830,9 @@ def _score_search_track(
     artist_norm = _normalize_search_text(clean_artist)
     # Keep guest credits searchable, but also compare the main artist and song.
     main_artist = _normalize_search_text(clean_artist.split(",", 1)[0])
-    main_title = _normalize_search_text(_main_search_title(clean_title))
+    main_title, title_forms = _search_title_forms(clean_title)
     combined_norm = f"{artist_norm} {title_norm}".strip()
     reversed_norm = f"{title_norm} {artist_norm}".strip()
-    parsed_title_norm = title_norm
-    if any(separator in clean_title for separator in (" - ", " – ", " — ")):
-        parsed_title = _title_without_artist(clean_title)
-        parsed_title_norm = _normalize_search_text(parsed_title) or title_norm
 
     title_tokens = set(title_norm.split())
     artist_tokens = set(artist_norm.split())
@@ -2783,23 +2847,23 @@ def _score_search_track(
 
     if len(query_tokens) >= 2 and title_recall > 0.0 and artist_recall > 0.0:
         score += 0.8
+        # A channel sharing one word with the artist is weaker than an artist
+        # credit, especially when the song title contains a typo.
+        if main_artist and (
+            query_norm.startswith(f"{main_artist} ") or query_norm.endswith(f" {main_artist}")
+        ):
+            score += 0.6
 
     # Compare complete phrases, with and without credits, in both orders.
-    candidate_strings = [
-        s
-        for s in (
-            title_norm,
-            parsed_title_norm,
-            main_title,
-            artist_norm,
-            combined_norm,
-            reversed_norm,
-            f"{main_artist} {main_title}".strip(),
-            f"{main_title} {main_artist}".strip(),
-        )
-        if s
-    ]
-    if query_norm:
+    candidate_strings = title_forms | {
+        artist_norm,
+        combined_norm,
+        reversed_norm,
+        f"{main_artist} {main_title}".strip(),
+        f"{main_title} {main_artist}".strip(),
+    }
+    candidate_strings.discard("")
+    if query_norm and candidate_strings:
         if query_norm in candidate_strings:
             score += 2.2
         elif len(main_title) >= 4 and (
@@ -2816,16 +2880,15 @@ def _score_search_track(
         ):
             score += 0.7
 
-        if candidate_strings:
-            best_ratio = max(
-                SequenceMatcher(None, query_norm, cand).ratio()
-                for cand in candidate_strings
-            )
-            score += best_ratio * 2.0
-            # A long description mentioning every word is weaker evidence
-            # than the same words matching the actual title and performer.
-            if title_recall == 1.0 and artist_recall == 0.0:
-                score -= 2.5 * (1.0 - best_ratio)
+        best_ratio = max(
+            SequenceMatcher(None, query_norm, cand).ratio()
+            for cand in candidate_strings
+        )
+        score += best_ratio * 2.0
+        # A long description mentioning every word is weaker evidence
+        # than the same words matching the actual title and performer.
+        if title_recall == 1.0 and artist_recall == 0.0:
+            score -= 2.5 * (1.0 - best_ratio)
     else:
         best_ratio = 0.0
 
@@ -2840,9 +2903,14 @@ def _score_search_track(
         elif not variants and not query_variants:
             score += 0.8
 
-    # Use provider order as a mild tie-breaker.
-    score += 0.45 / (1.0 + 0.25 * provider_index)
     return score
+
+
+def _matches_search_artist(track: Mapping[str, Any], phrase: str) -> bool:
+    artist = _strip_search_noise(track.get("artist"))
+    return phrase == _normalize_search_text(artist) or any(
+        phrase == _normalize_search_text(name) for name in artist.split(",")
+    )
 
 
 def _rank_search_tracks(
@@ -2856,6 +2924,7 @@ def _rank_search_tracks(
     # Match the song itself separately so "remix" cannot make another
     # song by the same artist more relevant than the requested title.
     song_query = _strip_search_noise(query)
+    phrase = _normalize_search_text(song_query)
     for name, pattern in _SEARCH_VARIANT_PATTERNS:
         if name in query_variants:
             song_query = pattern.sub(" ", song_query)
@@ -2864,19 +2933,29 @@ def _rank_search_tracks(
     if not query_tokens:
         return list(tracks)
 
-    scored: list[tuple[float, int, dict[str, Any]]] = []
-    for idx, track in enumerate(tracks):
+    def popularity(track: dict[str, Any]) -> int:
+        return track.get("view_count", track.get("popularity_rank", -1))
+
+    # A single artist named like a song should not take over a title search.
+    artists = [track for track in tracks if phrase and _matches_search_artist(track, phrase)]
+    by_artist = len(artists) >= 2 and any(popularity(t) >= 0 for t in artists)
+    has_counts = any(popularity(t) >= 0 for t in tracks)
+
+    def order(item: tuple[int, dict[str, Any]]) -> tuple[bool, float, float]:
+        idx, track = item
         track_score = _score_search_track(
             track,
             query_norm=query_norm,
             query_tokens=query_tokens,
             query_variants=query_variants,
-            provider_index=idx,
         )
-        scored.append((track_score, idx, track))
+        if not has_counts:
+            track_score += 0.45 / (1.0 + 0.25 * idx)
+        if by_artist and _matches_search_artist(track, phrase):
+            return True, popularity(track), track_score
+        return False, track_score, popularity(track)
 
-    scored.sort(key=lambda item: (-item[0], item[1]))
-    return [item[2] for item in scored]
+    return [track for _, track in sorted(enumerate(tracks), key=order, reverse=True)]
 
 
 # --------------------------------------------------------------------- search
@@ -2998,6 +3077,7 @@ def _search_yt_tracks_sync(
                 "artist": _extract_yt_artist(entry),
                 "duration": _coerce_duration(entry.get("duration")),
                 "thumbnail": _best_thumbnail(entry),
+                **(_search_counts(entry) if not is_direct_url else {}),
             }
         )
         if is_direct_url and len(results) >= limit:
@@ -3022,14 +3102,33 @@ def _matches_full_search(track: Mapping[str, Any], phrase: str) -> bool:
     title = _strip_search_noise(track.get("title"))
     artist = _strip_search_noise(track.get("artist"))
     main_artist = _normalize_search_text(artist.split(",", 1)[0])
-    main = _main_search_title(title)
-    # Videos often embed the channel's artist credit or append a version label.
-    forms = {title, main, _title_without_artist(main)}
+    _, forms = _search_title_forms(title)
     if _search_track_variants(track):
-        forms.add(re.split(r"\s*[\[(]", title, maxsplit=1)[0])
-    for form in forms:
-        name = _normalize_search_text(form)
+        forms.add(_normalize_search_text(re.split(r"\s*[\[(]", title, maxsplit=1)[0]))
+    for name in forms:
         if name and phrase in (name, f"{main_artist} {name}", f"{name} {main_artist}"):
+            return True
+    return False
+
+
+def _matches_search_words(track: Mapping[str, Any], words: list[str]) -> bool:
+    """Allow missing title words or typos, but require evidence for each query word."""
+    title = _normalize_search_text(track.get("title"))
+    artist = _normalize_search_text(track.get("artist"))
+    tokens = set(title.split() + artist.split())
+    return all(_token_overlap_score([word], tokens) > 0 for word in words)
+
+
+def _has_competing_artists(songs: list[dict[str, Any]], phrase: str) -> bool:
+    """A title alone can name recordings from several different performers."""
+    artists = set()
+    for song in songs:
+        _, titles = _search_title_forms(_strip_search_noise(song.get("title")))
+        if phrase not in titles:
+            continue
+        artist = _strip_search_noise(song.get("artist")).split(",", 1)[0]
+        artists.add(_normalize_search_text(artist))
+        if len(artists) > 1:
             return True
     return False
 
@@ -3039,18 +3138,27 @@ def _merge_search_matches(
     videos: list[dict[str, Any]],
     phrase: str,
     limit: int,
+    *,
+    keep_catalog_lead: bool = False,
 ) -> list[dict[str, Any]]:
     """Promote one unmarked video, then catalog versions, then partial matches."""
     matches = [video for video in videos if _matches_full_search(video, phrase)]
-    if not matches:
-        return songs
+    lead = next((video for video in matches if not _search_track_variants(video)), None)
+    if keep_catalog_lead:
+        # Put the best other recording beside the existing exact catalog hit.
+        return [songs[0], lead, *songs[1:]][:limit] if lead else songs
+    if lead is None:
+        # A partial match has to compete with the catalog on relevance.
+        words = phrase.split()
+        if len(words) > 1 or len(phrase) >= 4:
+            matches = [video for video in videos if _matches_search_words(video, words)]
+        if not matches:
+            return songs
+        return _rank_search_tracks(songs + matches, phrase)[:limit]
 
     # Leave room for catalog versions ahead of other uploads with the same title.
-    exact, remaining = [], []
-    lead = next((video for video in matches if not _search_track_variants(video)), None)
-    if lead:
-        matches.remove(lead)
-        exact.append(lead)
+    matches.remove(lead)
+    exact, remaining = [lead], []
     for song in songs:
         if _matches_full_search(song, phrase):
             exact.append(song)
@@ -3062,18 +3170,21 @@ def _merge_search_matches(
 async def _include_search_videos(
     query: str, songs: list[dict[str, Any]], limit: int
 ) -> list[dict[str, Any]]:
-    """Look in Videos when Songs lacks the requested recording."""
+    """Check Videos when the catalog result is missing or ambiguous."""
     requested = _detect_track_variants(query)
     phrase = _normalize_search_text(_strip_search_noise(query))
+    keep_catalog_lead = False
     if songs:
         top_versions = _search_track_variants(songs[0])
+        if phrase and _matches_search_artist(songs[0], phrase):
+            return songs
         if requested and requested <= top_versions:
             return songs
-        if not requested and not top_versions and (
-            _matches_full_search(songs[0], phrase)
-            or phrase == _normalize_search_text(songs[0].get("artist"))
-        ):
-            return songs
+        if not requested and not top_versions:
+            if _matches_full_search(songs[0], phrase):
+                if limit == 1 or not _has_competing_artists(songs, phrase):
+                    return songs
+                keep_catalog_lead = True
 
     try:
         videos = await asyncio.wait_for(
@@ -3089,7 +3200,9 @@ async def _include_search_videos(
     seen = {track["track_id"] for track in songs}
     extras = [video for video in videos if video["track_id"] not in seen]
     if not requested:
-        return _merge_search_matches(songs, extras, phrase, limit)
+        return _merge_search_matches(
+            songs, extras, phrase, limit, keep_catalog_lead=keep_catalog_lead
+        )
 
     versions = [video for video in extras if requested & _search_track_variants(video)]
     if not versions:
@@ -3756,7 +3869,7 @@ async def _fetch_deep_trending_cascade(
             )
             if not snap:
                 snap = await _run_in_io_pool(_load_trending_snapshot_sync)
-            pool = _merge_by_track_id([], snap, desired, max_per_artist=max_artist)
+            pool = _merge_by_track_id([], snap, desired, max_per_artist=3)
         except Exception:
             logger.debug("Не удалось загрузить глубокий снимок трендов", exc_info=True)
 
@@ -3799,8 +3912,38 @@ async def _refresh_deep_trending_cache(
     return result
 
 
+@functools.lru_cache(maxsize=1024)
+def _trending_song_key(artist: str, title: str) -> str:
+    """Keep the same song identifiable when a chart switches providers."""
+    pair = _chart_keys({"artist": artist, "title": title})
+    return hashlib.blake2s("\n".join(pair).encode(), digest_size=6).hexdigest()
+
+
+def _rotate_trending_pool(
+    pool: list[dict[str, Any]], rotation: int, recent: list[str]
+) -> list[dict[str, Any]]:
+    # Keep one order for the whole visit. Expanding 120 -> 300 must only append.
+    rng = random.Random(rotation)
+    history = {key: i for i, key in enumerate(recent)}
+    ranked = []
+    for rank, track in enumerate(pool[:TRENDING_DEEP_POOL_SIZE]):
+        key = _trending_song_key(track.get("artist") or "", track.get("title") or "")
+        # Older clients saved track IDs, before we identified songs across charts.
+        last = history.get(key, history.get(track["track_id"]))
+        # Unseen songs first, then older opening pages before newer ones.
+        group = 0 if last is None else 1 + last // 20
+        # Prefer chart leaders, but give lower-ranked songs a turn as well.
+        priority = (group, rank + rng.random() * TRENDING_DEEP_POOL_SIZE)
+        ranked.append((priority, track, key))
+    ranked.sort(key=lambda item: item[0])
+    return [
+        {**track, "rotation_key": key} for _, track, key in ranked
+    ] + pool[TRENDING_DEEP_POOL_SIZE:]
+
+
 async def get_trending_page(
-    offset: int = 0, limit: int = 20
+    offset: int = 0, limit: int = 20, *,
+    rotation: int | None = None, recent: list[str] | None = None,
 ) -> dict[str, Any]:
     """Return a paginated slice of trending tracks backed by a 100+ deep pool."""
     try:
@@ -3881,6 +4024,8 @@ async def get_trending_page(
         pool = list(fallback)
         exhausted = True
 
+    if rotation is not None and safe_offset < TRENDING_DEEP_POOL_SIZE:
+        pool = _rotate_trending_pool(pool, rotation, recent or [])
     items = pool[safe_offset : safe_offset + safe_limit]
     end_index = safe_offset + len(items)
     has_more = end_index < len(pool) or (
@@ -4184,94 +4329,52 @@ def _classify_track_region(title: Any, artist: Any) -> str:
     return "intl"
 
 
-def _apply_source_cluster_contagion(entries: list[dict[str, Any]]) -> None:
-    """Propagate dominant niche cluster within homogeneous playlists/seeds."""
-    by_source: dict[str, list[dict[str, Any]]] = {}
-    for entry in entries:
-        src = str(entry.get("source_id") or "")
-        if src:
-            by_source.setdefault(src, []).append(entry)
-
-    for src_entries in by_source.values():
-        if len(src_entries) < 4:
-            continue
-        niche_counts: dict[str, int] = {}
-        for item in src_entries:
-            reg = item["region"]
-            if reg.startswith("niche:"):
-                niche_counts[reg] = niche_counts.get(reg, 0) + 1
-        if not niche_counts:
-            continue
-        top_niche, top_count = max(niche_counts.items(), key=lambda kv: kv[1])
-        if top_count >= 3 and (top_count / len(src_entries)) >= 0.4:
-            for item in src_entries:
-                if item["region"] == "intl":
-                    item["region"] = top_niche
-
-
 def _extract_taste_hints(
     favorites: Iterable[Mapping[str, Any]] | None,
 ) -> dict[str, Any]:
-    fav_list = [f for f in (favorites or ()) if isinstance(f, Mapping)]
-    liked_ids: set[str] = set()
-    liked_titles: set[str] = set()
-    liked_artists: set[str] = set()
+    """Collect exclusions for all known tracks and rank artists by listening feedback."""
+    known_ids: set[str] = set()
+    known_titles: set[str] = set()
     liked_tokens: set[str] = set()
-    artist_counts: dict[str, int] = {}
+    artist_scores: dict[str, int] = {}
+    artist_skips: dict[str, int] = {}
     artist_display: dict[str, str] = {}
-    niche_counts: dict[str, int] = {}
-    region_counts: dict[str, int] = {"ru": 0, "intl": 0, "niche": 0}
 
-    for fav in fav_list:
-        tid = str(fav.get("track_id") or "").strip()
+    for track in favorites or ():
+        tid = str(track.get("track_id") or "").strip()
         if tid:
-            liked_ids.add(tid)
-        parsed = _parse_favorite_item(fav)
-        title = parsed["title"] or str(fav.get("title") or "").strip()
-        artist = parsed["artist"] or str(fav.get("artist") or "").strip()
-        norm_title = _normalize_song_title(title)
-        if norm_title:
-            liked_titles.add(norm_title)
-        raw_norm_title = _normalize_song_title(fav.get("title"))
-        if raw_norm_title:
-            liked_titles.add(raw_norm_title)
+            known_ids.add(tid)
+        parsed = _parse_favorite_item(track)
+        title = parsed["title"] or str(track.get("title") or "").strip()
+        artist = parsed["artist"] or str(track.get("artist") or "").strip()
+        for name in (title, track.get("title")):
+            key = _normalize_song_title(name)
+            if key:
+                known_titles.add(key)
+
+        score = track.get("taste_score", 10)
         if artist:
-            akey = artist.lower()
-            liked_artists.add(akey)
-            artist_counts[akey] = artist_counts.get(akey, 0) + 1
-            artist_display.setdefault(akey, artist)
-        liked_tokens.update(_tokenize_music_text(f"{artist} {title}"))
+            key = artist.lower()
+            artist_scores[key] = artist_scores.get(key, 0) + score
+            artist_skips[key] = artist_skips.get(key, 0) + track.get("skips", 0)
+            artist_display.setdefault(key, artist)
+        if score > 0:
+            liked_tokens.update(_tokenize_music_text(f"{artist} {title}"))
 
-        reg = _classify_track_region(title, artist)
-        if reg.startswith("niche:"):
-            niche_counts[reg] = niche_counts.get(reg, 0) + 1
-            region_counts["niche"] += 1
-        elif reg == "ru":
-            region_counts["ru"] += 1
-        else:
-            region_counts["intl"] += 1
-
-    total_favs = len(fav_list)
-    allowed_niches: set[str] = set()
-    if total_favs >= 2:
-        for cluster, count in niche_counts.items():
-            if count >= 2 and (count / total_favs) >= 0.2:
-                allowed_niches.add(cluster)
-
+    for key, skips in artist_skips.items():
+        if skips >= 2:
+            artist_scores[key] -= 7
     top_artists = [
-        artist_display[k]
-        for k, _ in sorted(artist_counts.items(), key=lambda item: -item[1])
+        artist_display[key]
+        for key, score in sorted(artist_scores.items(), key=lambda item: -item[1])
+        if score > 0
     ][:6]
-
     return {
-        "liked_ids": liked_ids,
-        "liked_titles": liked_titles,
-        "liked_artists": liked_artists,
+        "known_ids": known_ids,
+        "known_titles": known_titles,
+        "artist_scores": artist_scores,
         "liked_tokens": liked_tokens,
-        "allowed_niches": allowed_niches,
         "top_artists": top_artists,
-        "region_counts": region_counts,
-        "total_favs": total_favs,
     }
 
 
@@ -4285,74 +4388,6 @@ def _track_matches_mood(track: Mapping[str, Any], vibe: str) -> bool:
     return not bool(neg_re.search(combined))
 
 
-def _interleave_wave_tracks(
-    buckets: dict[str, list[dict[str, Any]]],
-    limit: int,
-) -> list[dict[str, Any]]:
-    """Interleave selected buckets while preventing consecutive same-artist/niche runs."""
-    queues: dict[str, list[dict[str, Any]]] = {
-        k: list(v) for k, v in buckets.items() if v
-    }
-    total = sum(len(v) for v in queues.values())
-    if total == 0:
-        return []
-
-    target_total = min(limit, total)
-    order_weights: dict[str, float] = {
-        k: len(v) / float(total) for k, v in queues.items()
-    }
-    picked_counts: dict[str, int] = {k: 0 for k in queues}
-    result: list[dict[str, Any]] = []
-    last_artist = ""
-    last_bucket = ""
-    same_bucket_streak = 0
-
-    while len(result) < target_total:
-        available = [k for k, v in queues.items() if v]
-        if not available:
-            break
-
-        step = len(result) + 1
-        # Rank buckets by deficit from ideal proportion, avoiding streaks and niche adjacency
-        def _bucket_priority(bkey: str) -> tuple[int, float]:
-            is_niche = bkey.startswith("niche:")
-            niche_adjacent = 1 if (is_niche and last_bucket.startswith("niche:")) else 0
-            streak_penalty = 1 if (bkey == last_bucket and same_bucket_streak >= 2 and len(available) > 1) else 0
-            deficit = (order_weights[bkey] * step) - picked_counts[bkey]
-            return (niche_adjacent + streak_penalty, -deficit)
-
-        available.sort(key=_bucket_priority)
-
-        chosen_bucket = None
-        chosen_idx = 0
-        for bkey in available:
-            items = queues[bkey]
-            for idx, entry in enumerate(items):
-                if entry["artist_key"] and entry["artist_key"] == last_artist:
-                    continue
-                chosen_bucket = bkey
-                chosen_idx = idx
-                break
-            if chosen_bucket is not None:
-                break
-
-        if chosen_bucket is None:
-            chosen_bucket = available[0]
-            chosen_idx = 0
-
-        chosen = queues[chosen_bucket].pop(chosen_idx)
-        result.append(chosen["track"])
-        picked_counts[chosen_bucket] += 1
-        last_artist = chosen["artist_key"]
-        if chosen_bucket == last_bucket:
-            same_bucket_streak += 1
-        else:
-            last_bucket = chosen_bucket
-            same_bucket_streak = 1
-
-    return result
-
-
 def _prepare_wave_entries(
     candidates: Iterable[Mapping[str, Any]],
     *,
@@ -4362,7 +4397,7 @@ def _prepare_wave_entries(
     seen_titles: set[str],
     allow_unknown_duration: bool,
 ) -> list[dict[str, Any]]:
-    """Filter and score candidates before applying regional quotas."""
+    """Score related tracks using artist feedback and title similarity."""
     raw_entries: list[dict[str, Any]] = []
     for item in candidates:
         if not isinstance(item, Mapping):
@@ -4389,13 +4424,9 @@ def _prepare_wave_entries(
         artist_clean = parsed["artist"] or str(track.get("artist") or "").strip()
         artist_key = artist_clean.lower()
         title_clean = str(track.get("title") or "").strip()
-        region = _classify_track_region(title_clean, artist_clean)
-
-        # Gentle user taste bonus without breaking mood or region quotas
-        taste_bonus = 0.0
-        if artist_key and artist_key in hints["liked_artists"]:
-            taste_bonus += 1.2
-        elif hints["liked_tokens"]:
+        artist_score = hints["artist_scores"].get(artist_key, 0)
+        taste_bonus = max(-2.0, min(2.0, artist_score / 6))
+        if artist_score == 0 and hints["liked_tokens"]:
             tokens = _tokenize_music_text(f"{artist_clean} {title_clean}")
             if tokens & hints["liked_tokens"]:
                 taste_bonus += 0.5
@@ -4412,9 +4443,8 @@ def _prepare_wave_entries(
             {
                 "track": _catalog_track(track, track_id, title=title_clean),
                 "source_id": source_id,
-                "region": region,
                 "artist_key": artist_key,
-                "score": base_score + taste_bonus + random.uniform(0.0, 1.35),
+                "score": base_score + taste_bonus + random.uniform(0.0, 0.15),
                 "is_piano_calm": is_piano_calm,
             }
         )
@@ -4430,8 +4460,7 @@ def _round_robin_bucket(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
         by_source.setdefault(entry["source_id"], []).append(entry)
     for tracks in by_source.values():
         tracks.sort(key=lambda entry: -entry["score"])
-    sources = list(by_source)
-    random.shuffle(sources)
+    sources = sorted(by_source, key=lambda source: -by_source[source][0]["score"])
     return _round_robin([by_source[source] for source in sources])
 
 
@@ -4459,21 +4488,16 @@ def _select_balanced_wave(
     exclude_titles: Iterable[str] | None = None,
     allow_unknown_duration: bool = True,
     max_per_artist: int = WAVE_MAX_TRACKS_PER_ARTIST,
-    target_ru_ratio: float = 0.52,
-    target_intl_ratio: float = 0.40,
+    hints: Mapping[str, Any] | None = None,
 ) -> list[dict[str, Any]]:
-    """Deduplicate, balance RU/INTL/niche quotas, respect tastes, and diversify seeds."""
-    safe_limit = max(1, int(limit))
-    hints = _extract_taste_hints(favorites)
-
-    seen_ids = {str(x).strip() for x in (exclude_ids or ()) if str(x).strip()}
-    seen_titles = {str(x).strip() for x in (exclude_titles or ()) if str(x).strip()}
+    """Mix related sources and limit repetitions without language quotas."""
+    hints = hints or _extract_taste_hints(favorites)
+    seen_ids = set(exclude_ids or ())
+    seen_titles = set(exclude_titles or ())
     if exclude_favorites:
-        seen_ids.update(hints["liked_ids"])
-        seen_titles.update(hints["liked_titles"])
-    allowed_niches: set[str] = hints["allowed_niches"]
-
-    raw_entries = _prepare_wave_entries(
+        seen_ids.update(hints["known_ids"])
+        seen_titles.update(hints["known_titles"])
+    entries = _prepare_wave_entries(
         candidates,
         vibe=vibe,
         hints=hints,
@@ -4481,148 +4505,37 @@ def _select_balanced_wave(
         seen_titles=seen_titles,
         allow_unknown_duration=allow_unknown_duration,
     )
-    if not raw_entries:
-        return []
-
-    _apply_source_cluster_contagion(raw_entries)
-    ru_items = _round_robin_bucket([e for e in raw_entries if e["region"] == "ru"])
-    intl_items = _round_robin_bucket([e for e in raw_entries if e["region"] == "intl"])
-    user_niche_items = _round_robin_bucket(
-        [e for e in raw_entries if e["region"] in allowed_niches]
-    )
-    niche_items = _round_robin_bucket(
-        [
-            e
-            for e in raw_entries
-            if e["region"].startswith("niche:") and e["region"] not in allowed_niches
-        ]
-    )
-
-    # Compute regional quotas
-    target_ru = max(0, round(safe_limit * target_ru_ratio))
-    target_intl = max(0, round(safe_limit * target_intl_ratio))
-    max_niche_total = 0 if safe_limit <= 4 else min(2, int(safe_limit * 0.15))
-    max_user_niche = max(0, round(safe_limit * 0.35)) if user_niche_items else 0
-    if user_niche_items:
-        reserved_ru = max_user_niche // 2
-        reserved_intl = max_user_niche - reserved_ru
-        target_ru = max(0, target_ru - reserved_ru)
-        target_intl = max(0, target_intl - reserved_intl)
-
-    max_piano_calm = max(2, int(safe_limit * 0.25)) if vibe == "calm" else safe_limit
-    piano_calm_count = 0
+    ordered = _round_robin_bucket(entries)
+    # A frequently skipped artist should rank below fresh suggestions,
+    # even when its radio source has few candidates.
+    ordered.sort(key=lambda e: hints["artist_scores"].get(e["artist_key"], 0) < 0)
+    selected: list[dict[str, Any]] = []
     artist_counts: dict[str, int] = {}
-    niche_cluster_counts: dict[str, int] = {}
-
-    picked_ids: set[str] = set()
-
-    def _fill_from_pool(
-        pool: list[dict[str, Any]],
-        dest: list[dict[str, Any]],
-        quota: int,
-        *,
-        artist_cap: int,
-        respect_piano_cap: bool = True,
-        per_cluster_cap: int | None = None,
-    ) -> None:
-        nonlocal piano_calm_count
-        for entry in pool:
-            if len(dest) >= quota:
-                break
-            track_id = entry["track"]["track_id"]
+    picked: set[str] = set()
+    piano_limit = max(2, int(limit * 0.25))
+    piano_count = 0
+    last_artist = ""
+    for artist_cap, relaxed in ((1, False), (max_per_artist, False), (max_per_artist, True)):
+        for entry in ordered:
+            if len(selected) >= limit:
+                return selected
+            track = entry["track"]
             artist = entry["artist_key"]
-            region = entry["region"]
-            if track_id in picked_ids:
-                continue
-            if (
-                per_cluster_cap is not None
-                and niche_cluster_counts.get(region, 0) >= per_cluster_cap
-            ):
+            if track["track_id"] in picked:
                 continue
             if artist and artist_counts.get(artist, 0) >= artist_cap:
                 continue
-            if (
-                respect_piano_cap
-                and entry["is_piano_calm"]
-                and piano_calm_count >= max_piano_calm
-            ):
-                continue
-
-            picked_ids.add(track_id)
-            if artist:
-                artist_counts[artist] = artist_counts.get(artist, 0) + 1
-            if entry["is_piano_calm"]:
-                piano_calm_count += 1
-            if region.startswith("niche:"):
-                niche_cluster_counts[region] = niche_cluster_counts.get(region, 0) + 1
-            dest.append(entry)
-
-    # Keep the same region order during the first pass, top-up and final mix.
-    core_pools = (
-        ("ru", ru_items, target_ru),
-        ("intl", intl_items, target_intl),
-        ("user_niche", user_niche_items, max_user_niche),
-    )
-    buckets: dict[str, list[dict[str, Any]]] = {}
-    for region, pool, quota in core_pools:
-        buckets[region] = []
-        _fill_from_pool(pool, buckets[region], quota, artist_cap=1)
-
-    picked_niche: list[dict[str, Any]] = []
-    if max_niche_total > 0:
-        _fill_from_pool(
-            niche_items,
-            picked_niche,
-            max_niche_total,
-            artist_cap=1,
-            per_cluster_cap=max_niche_total,
-        )
-
-    # Only the core pools can exceed their initial quotas.
-    for artist_cap, respect_piano in (
-        (1, True),
-        (max_per_artist, True),
-        (max_per_artist, False),
-    ):
-        while len(picked_ids) < safe_limit:
-            before = len(picked_ids)
-            for region, pool, _ in core_pools:
-                if len(picked_ids) >= safe_limit:
-                    break
-                picked = buckets[region]
-                _fill_from_pool(
-                    pool,
-                    picked,
-                    len(picked) + 1,
-                    artist_cap=artist_cap,
-                    respect_piano_cap=respect_piano,
-                )
-            if len(picked_ids) == before:
-                break
-
-    # Recalculate the niche cap for a partially filled wave.
-    core_count = sum(len(picked) for picked in buckets.values())
-    if core_count > 0 and picked_niche:
-        allowed_for_size = min(2, int((core_count + len(picked_niche)) * 0.15))
-        if core_count >= 6:
-            allowed_for_size = max(1, allowed_for_size)
-        if len(picked_niche) > allowed_for_size:
-            picked_niche = picked_niche[:allowed_for_size]
-    elif core_count == 0 and not picked_niche and niche_items:
-        # Extreme fallback only if literally zero RU/INTL candidates exist anywhere
-        _fill_from_pool(
-            niche_items,
-            picked_niche,
-            min(safe_limit, len(niche_items)),
-            artist_cap=max_per_artist,
-            respect_piano_cap=False,
-        )
-
-    buckets = {region: tracks for region, tracks in buckets.items() if tracks}
-    for entry in picked_niche:
-        buckets.setdefault(entry["region"], []).append(entry)
-
-    return _interleave_wave_tracks(buckets, safe_limit)
+            if not relaxed:
+                if artist and artist == last_artist:
+                    continue
+                if entry["is_piano_calm"] and piano_count >= piano_limit:
+                    continue
+            picked.add(track["track_id"])
+            last_artist = artist
+            artist_counts[artist] = artist_counts.get(artist, 0) + 1
+            piano_count += int(entry["is_piano_calm"])
+            selected.append(track)
+    return selected
 
 
 _mood_categories_cache: _TTLLRUCache[str, list[dict[str, str]]] = _TTLLRUCache(
@@ -4754,11 +4667,17 @@ def build_taste_profile(
     return profile
 
 
+_WAVE_TRIBUTE_RE = re.compile(
+    r"\b(?:originally\s+(?:performed|recorded|sung)\s+by|made\s+popular\s+by|in\s+the\s+style\s+of)\b",
+    re.IGNORECASE,
+)
+
+
 def _is_wave_track(
     track: Mapping[str, Any], *, allow_unknown_duration: bool = False
 ) -> bool:
     title = str(track.get("title") or "").strip()
-    if not title or TITLE_EXCLUDE_RE.search(title):
+    if not title or TITLE_EXCLUDE_RE.search(title) or _WAVE_TRIBUTE_RE.search(title):
         return False
     duration = _coerce_duration(track.get("duration"))
     if duration <= 0:
@@ -5525,18 +5444,16 @@ def _fetch_ytmusic_song_related_sync(
 def _select_weighted_favorite_seeds(
     favorites: list[Mapping[str, Any]], max_seeds: int = 5
 ) -> list[dict[str, Any]]:
-    """Select seed favorites weighted by how frequently their artist appears in favorites."""
-    artist_freq: dict[str, int] = {}
+    """Prefer strong listening signals while keeping several artists in rotation."""
     parsed_items: list[dict[str, Any]] = []
 
     for fav in favorites:
         track_id = str(fav.get("track_id") or "").strip()
-        if not track_id or "://" in track_id:
+        score = fav.get("taste_score", 10)
+        if not track_id or "://" in track_id or score <= 0:
             continue
         parsed = _parse_favorite_item(fav)
         artist_key = parsed["artist"].lower()
-        if artist_key:
-            artist_freq[artist_key] = artist_freq.get(artist_key, 0) + 1
         parsed_items.append(
             {
                 "track_id": track_id,
@@ -5544,6 +5461,8 @@ def _select_weighted_favorite_seeds(
                 "title": parsed["title"],
                 "duration": _coerce_duration(fav.get("duration")),
                 "artist_key": artist_key,
+                "weight": min(score, 30),
+                "history_similarity": fav.get("history_similarity", 0),
             }
         )
 
@@ -5557,11 +5476,18 @@ def _select_weighted_favorite_seeds(
     while pool and len(selected) < max_seeds:
         weights: list[float] = []
         for item in pool:
-            base_weight = float(1 + artist_freq.get(item["artist_key"], 0))
+            base_weight = float(item["weight"])
             if item["artist_key"] and item["artist_key"] in used_artists:
                 base_weight *= 0.35
             weights.append(base_weight)
-        chosen = random.choices(pool, weights=weights, k=1)[0]
+        if not selected and (
+            max(weights) > min(weights) or any(t["history_similarity"] for t in pool)
+        ):
+            # History breaks ties only for the first radio seed. Later seeds
+            # keep the weighted rotation and artist diversity.
+            chosen = max(pool, key=lambda t: (t["weight"], t["history_similarity"]))
+        else:
+            chosen = random.choices(pool, weights=weights, k=1)[0]
         pool.remove(chosen)
         selected.append(chosen)
         if chosen["artist_key"]:
@@ -5912,59 +5838,6 @@ class _PersonalizedWave:
         if self.history_tracks and self.valid_count() < self.limit:
             self.add(self.history_tracks, "history", 0.6)
 
-        remaining = self.remaining()
-        if (
-            self.valid_count() < self.limit
-            and not _is_shutting_down()
-            and remaining > 2.0
-        ):
-            try:
-                trending_tracks = await asyncio.wait_for(
-                    get_trending_tracks(limit=max(self.limit, 25)),
-                    timeout=min(15.0, remaining),
-                )
-                shuffled_trending = list(trending_tracks)
-                random.shuffle(shuffled_trending)
-                self.add(shuffled_trending, "trending", 0.4)
-            except asyncio.CancelledError:
-                raise
-            except Exception:
-                logger.debug(
-                    "Trending top-up for personalized wave failed", exc_info=True
-                )
-
-        if (
-            self.valid_count() < self.limit
-            and not _is_shutting_down()
-            and self.remaining() > 2.0
-        ):
-            await self.add_mood_fallbacks()
-
-    async def add_mood_fallbacks(self) -> None:
-        moods = list(_SUPPORTED_WAVE_MOODS)
-        random.shuffle(moods)
-        for mood in moods:
-            remaining = self.remaining()
-            if (
-                self.valid_count() >= self.limit
-                or _is_shutting_down()
-                or remaining <= 2.0
-            ):
-                break
-            try:
-                mood_tracks = await asyncio.wait_for(
-                    get_wave_by_mood(
-                        mood,
-                        limit=min(MAX_SEARCH_RESULTS, self.limit + 8),
-                    ),
-                    timeout=min(15.0, remaining),
-                )
-                self.add(mood_tracks, f"mood:{mood}", 0.3)
-            except asyncio.CancelledError:
-                raise
-            except Exception:
-                continue
-
 
 async def get_wave_personalized(
     favorites: list[dict[str, Any]] | None,
@@ -5972,7 +5845,7 @@ async def get_wave_personalized(
     *,
     exclude_ids: Iterable[str] | None = None,
 ) -> list[dict[str, Any]]:
-    """Collect from several seeds, then balance artists and regions."""
+    """Build a radio queue from the listener's music and related tracks."""
     if _is_shutting_down():
         raise AudioServiceError("Сервис аудио завершает работу")
 
@@ -5989,7 +5862,7 @@ async def get_wave_personalized(
     wave = _PersonalizedWave(
         limit=safe_limit,
         deadline=deadline,
-        excluded_ids=hints["liked_ids"] | extra_excluded,
+        excluded_ids=hints["known_ids"] | extra_excluded,
         ranked_artists=ranked_artists,
     )
 
@@ -6001,25 +5874,13 @@ async def get_wave_personalized(
             await wave.add_related(browse_ids)
     await wave.top_up()
 
-    # Respect user's RU/INTL script ratio when they have >= 3 favorites, else balanced 52/40
-    total_favs = hints["total_favs"]
-    if total_favs >= 3:
-        ru_frac = hints["region_counts"]["ru"] / float(total_favs)
-        target_ru_ratio = max(0.35, min(0.70, ru_frac))
-        target_intl_ratio = max(0.25, 0.92 - target_ru_ratio)
-    else:
-        target_ru_ratio = 0.52
-        target_intl_ratio = 0.40
-
     selected = _select_balanced_wave(
         wave.candidates,
         safe_limit,
         vibe="",
-        favorites=fav_list,
+        hints=hints,
         exclude_ids=extra_excluded,
         allow_unknown_duration=True,
-        target_ru_ratio=target_ru_ratio,
-        target_intl_ratio=target_intl_ratio,
     )
 
     if len(selected) < safe_limit and wave.remaining() <= 0:
@@ -6028,7 +5889,6 @@ async def get_wave_personalized(
             len(selected),
             safe_limit,
         )
-
     return selected
 
 
@@ -6052,6 +5912,7 @@ def _clone_stream_info(info: ResolvedStreamInfo) -> ResolvedStreamInfo:
 
 def _invalidate_stream_info(track_id: str) -> None:
     _stream_info_cache.invalidate(track_id)
+    _stream_access_cache.invalidate(track_id)
 
 
 def _is_direct_http_media_url(url: Any, protocol: Any = None) -> bool:
@@ -6358,6 +6219,7 @@ def _extract_yt_stream_info_sync(track_id: str) -> ResolvedStreamInfo:
             fmt
             for fmt in formats
             if isinstance(fmt, Mapping)
+            and fmt.get("acodec") != "none"
             and _is_direct_http_media_url(fmt.get("url"), fmt.get("protocol"))
         ]
         candidate_formats = [
@@ -6387,6 +6249,11 @@ def _extract_yt_stream_info_sync(track_id: str) -> ResolvedStreamInfo:
             raw_headers = chosen.get("http_headers") or raw_headers
 
     if not stream_url:
+        host = urlsplit(target_url).hostname or ""
+        if info.get("availability") == "needs_auth" and (
+            host in {"youtube.com", "youtu.be"} or host.endswith(".youtube.com")
+        ):
+            raise YouTubeAccessError(age_restricted=str(info.get("age_limit")) == "18")
         raise AudioServiceError(f"yt-dlp не вернул прямой URL для {track_id!r}")
 
     headers: dict[str, str] = {}
@@ -6468,6 +6335,9 @@ async def _resolve_stream_info(
         cached = _stream_info_cache.get(track_id)
         if cached is not None:
             return _clone_stream_info(cached), True
+        age_restricted = _stream_access_cache.get(track_id)
+        if age_restricted is not None:
+            raise YouTubeAccessError(age_restricted=age_restricted)
 
     loop = asyncio.get_running_loop()
     inflight_key = (track_id, force_refresh)
@@ -6497,7 +6367,11 @@ async def _resolve_stream_info(
             task.add_done_callback(_cleanup)
 
     assert task is not None
-    resolved = await asyncio.shield(task)
+    try:
+        resolved = await asyncio.shield(task)
+    except YouTubeAccessError as exc:
+        _stream_access_cache.set(track_id, exc.age_restricted)
+        raise
     return _clone_stream_info(resolved), False
 
 
@@ -7539,7 +7413,9 @@ async def _download_audio_to_cache(
             )
             active_destination = _stream_cache_path(destination.parent, key, active_info)
             _ensure_protected(active_destination)
-            return await _download_current()
+            result = await _download_current()
+            logger.info("Аудио для %r загружено по обновлённой ссылке CDN", track_id)
+            return result
 
     try:
         try:
@@ -7578,7 +7454,7 @@ async def _download_audio_to_cache(
             ) from primary_exc
 
         try:
-            return await _download_via_ytdlp(
+            result = await _download_via_ytdlp(
                 track_id,
                 active_destination,
                 active_info.yt_id,
@@ -7586,6 +7462,9 @@ async def _download_audio_to_cache(
                 protect_path=protect_path or _ensure_protected,
                 timeout=fallback_budget,
             )
+            source = "превью Deezer" if result[1] else "yt-dlp"
+            logger.info("Резервная загрузка для %r завершена (%s)", track_id, source)
+            return result
         except asyncio.CancelledError:
             raise
         except Exception as fallback_exc:

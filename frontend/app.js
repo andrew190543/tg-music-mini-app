@@ -2,6 +2,8 @@
   "use strict";
 
   const tg = window.Telegram?.WebApp;
+  const isGuest = Boolean(document.querySelector('meta[name="telegram-auth-required"]'))
+    && !hasTelegramWebAppInitData();
   const isIOS =
     /iPad|iPhone|iPod/.test(navigator.userAgent || "") ||
     (navigator.platform === "MacIntel" && navigator.maxTouchPoints > 1);
@@ -13,11 +15,12 @@
   const DEFAULT_VOLUME = 0.5;
   const PLAYER_STATE_STORAGE_KEY = "tg-music-player-state";
   const TRENDING_CACHE_STORAGE_KEY = "tg-music-trending-cache-v2";
-  const TRENDING_CACHE_MAX_AGE_MS = 30 * 60 * 1000;
+  const TRENDING_RECENT_LIMIT = 80;
   const PLAYER_STATE_PERSIST_MS = 5000;
   const PLAYER_STATE_MAX_QUEUE = 200;
   const SEARCH_LIMIT = 50;
-  const SEARCH_DEBOUNCE_MS = 1500;
+  const SEARCH_HISTORY_LIMIT = 4;
+  const SEARCH_DEBOUNCE_MS = 2500;
   const TRENDING_LIMIT = 20;
   const BULK_POLL_INTERVAL_MS = 1500;
   const API_TIMEOUT_MS = 35000;
@@ -39,6 +42,17 @@
 
   function isTransientStatus(status) {
     return status === 408 || status === 429 || status === 502 || status === 503 || status === 504;
+  }
+
+  async function responseError(response) {
+    const restricted = response.status === 403 && response.headers.has("X-Track-Restriction");
+    const body = restricted ? await response.json().catch(() => null) : null;
+    const error = new Error(restricted
+      ? body?.detail || "YouTube ограничил доступ к треку"
+      : `HTTP ${response.status}`);
+    error.status = response.status;
+    error.trackRestricted = restricted;
+    return error;
   }
 
   function waitMs(ms, signal) {
@@ -91,8 +105,7 @@
         });
 
         if (!response.ok) {
-          const err = new Error(`HTTP ${response.status}`);
-          err.status = response.status;
+          const err = await responseError(response);
           if (attempt < retries && isTransientStatus(response.status)) {
             lastError = err;
             await waitMs(450 * (attempt + 1), signal);
@@ -151,6 +164,8 @@
   const favoritesDownloadZip = document.getElementById("favorites-download-zip");
   const libraryList = document.getElementById("library-list");
   const libraryCount = document.getElementById("library-count");
+  const importDialog = document.getElementById("music-import");
+  const importOpen = document.getElementById("import-open");
   const libraryEmpty = document.getElementById("library-empty");
   const libraryViewFavorites = document.getElementById("library-view-favorites");
   const libraryViewPlaylists = document.getElementById("library-view-playlists");
@@ -245,6 +260,17 @@
   };
 
   const audio = PlayerState.audio;
+  let selectedFromSearch = false;
+  const listening = window.createListeningTracker?.(audio, (progress) => {
+    if (isGuest) return;
+    // Keep playback independent of connection quality and analytics failures.
+    void fetch("/api/listening", {
+      method: "POST",
+      headers: apiHeaders({ "Content-Type": "application/json" }),
+      keepalive: true,
+      body: JSON.stringify({ ...progress, user_id: PlayerState.userId }),
+    }).catch(() => {});
+  });
   audio.preload = "auto";
 
   const repeatStates = ["none", "all", "one"];
@@ -284,19 +310,19 @@
 
   let appToastTimer = null;
 
-  function showAppToast(message, { error = false, durationMs = 2800, undo } = {}) {
+  function showAppToast(message, { error = false, durationMs = 2800, action, label } = {}) {
     if (!appToast || !message) {
       return;
     }
     appToast.textContent = String(message);
-    if (undo) {
+    if (action) {
       const button = document.createElement("button");
       button.type = "button";
-      button.textContent = "Вернуть";
+      button.textContent = label;
       button.addEventListener("click", () => {
         appToast.hidden = true;
         appToast.replaceChildren();
-        undo();
+        action();
       });
       appToast.append(button);
     }
@@ -312,6 +338,21 @@
         appToast.replaceChildren();
       }
     }, Math.max(1200, durationMs));
+  }
+
+  function showTrackRestriction(track, error) {
+    const id = track?.track_id || "";
+    const url = /^[a-zA-Z0-9_-]{11}$/.test(id)
+      ? `https://www.youtube.com/watch?v=${id}` : null;
+    showAppToast(error.message, {
+      error: true,
+      durationMs: 5500,
+      label: "Открыть в YouTube",
+      action: url && (() => {
+        if (tg?.initData && tg.openLink) tg.openLink(url);
+        else window.open(url, "_blank", "noopener,noreferrer");
+      }),
+    });
   }
 
   function haptic(type = "light") {
@@ -889,6 +930,10 @@
   }
 
   function handleTelegramBack() {
+    if (importDialog.open) {
+      document.getElementById("import-close").click();
+      return;
+    }
     if (!actionMenu.hidden) {
       closeActions();
       return;
@@ -921,6 +966,7 @@
       return;
     }
     const shouldShow =
+      importDialog.open ||
       !actionMenu.hidden ||
       (playlistCreateModal && !playlistCreateModal.hidden) ||
       (playlistMenu && !playlistMenu.hidden) ||
@@ -1005,6 +1051,7 @@
   let activeTab = "search";
 
   function activateTab(name, { keepFocus = false, skipSearch = false } = {}) {
+    if (name === "library" && !canUseCollection()) return;
     if (searchHistoryHideTimer !== null) {
       window.clearTimeout(searchHistoryHideTimer);
       searchHistoryHideTimer = null;
@@ -1072,7 +1119,6 @@
   let popularTracks = [];
   let popularLoaded = false;
   let popularOffset = 0;
-  let popularTotal = 0;
   let popularHasMore = false;
   let popularLoadingMore = false;
   let popularMorePromise = null;
@@ -1100,32 +1146,44 @@
       if (!tracks.length) {
         return null;
       }
-      // Older caches stored every loaded page and the last page's hasMore.
-      const fresh =
-        parsed.pageSize === TRENDING_LIMIT &&
-        Date.now() - Number(parsed.savedAt || 0) < TRENDING_CACHE_MAX_AGE_MS;
       const total = Math.max(Number(parsed.total) || 0, parsed.tracks.length);
       const hasMore =
         total > tracks.length || (parsed.hasMore ?? tracks.length >= TRENDING_LIMIT);
-      return { tracks, fresh, total, hasMore };
+      return {
+        tracks, total, hasMore, nextOffset: tracks.length,
+        rotation: Number.isInteger(parsed.rotation) ? parsed.rotation : null,
+        recent: Array.isArray(parsed.recent) ? parsed.recent : [],
+        shown: Array.isArray(parsed.shown) ? parsed.shown : tracks.map((t) => t.track_id),
+      };
     } catch {
       return null;
     }
   }
 
-  function writeCachedTrending(tracks) {
-    if (!Array.isArray(tracks) || !tracks.length) {
-      return;
-    }
+  // Keep the order fixed across pagination, tab switches and search.
+  const cachedTrending = readCachedTrending();
+  let popularRotation = Math.floor(Math.random() * 2 ** 32);
+  let popularRecent = cachedTrending
+    ? [...cachedTrending.recent, ...cachedTrending.shown].slice(-TRENDING_RECENT_LIMIT)
+    : [];
+
+  function trendingUrl(offset) {
+    const url = `/api/trending?offset=${offset}&limit=${TRENDING_LIMIT}`;
+    if (popularRotation === null) return url;
+    return `${url}&rotation=${popularRotation}&recent=${encodeURIComponent(popularRecent.join(","))}`;
+  }
+
+  function writeCachedTrending(page, items) {
     try {
       window.localStorage.setItem(
         TRENDING_CACHE_STORAGE_KEY,
         JSON.stringify({
-          pageSize: TRENDING_LIMIT,
-          tracks: tracks.slice(0, TRENDING_LIMIT),
-          total: popularTotal,
-          hasMore: popularHasMore,
-          savedAt: Date.now(),
+          tracks: page.tracks.slice(0, TRENDING_LIMIT),
+          total: page.total,
+          hasMore: page.hasMore,
+          rotation: popularRotation,
+          recent: popularRecent,
+          shown: items.slice(0, TRENDING_LIMIT).map((t) => t.rotation_key || t.track_id),
         })
       );
     } catch {
@@ -1455,7 +1513,28 @@
     }
   }
 
-  async function loadTrending({ background = false } = {}) {
+  function showTrendingPage(page) {
+    if (page === cachedTrending) {
+      popularRotation = page.rotation;
+      popularRecent = page.recent;
+    }
+    popularTracks = page.tracks;
+    popularLoaded = true;
+    popularOffset = page.nextOffset;
+    popularHasMore = page.hasMore;
+    if (!lastOnlineSearchQuery && activeTab === "search") {
+      renderTracks(popularTracks);
+      syncQueueFromCards({
+        preserveCurrent: Boolean(audio.src || pendingResume),
+        onlyIfCatalog: true,
+      });
+      setSearchCount(pluralizeTracks(popularTracks.length));
+      hideSearchEmpty();
+    }
+    updateTrendingMoreUI();
+  }
+
+  async function loadTrending() {
     const requestId = ++searchRequestId;
     const generation = ++popularGeneration;
     if (searchTimer !== null) {
@@ -1472,21 +1551,19 @@
     const controller = new AbortController();
     activeListAbort = controller;
 
-    if (!background) {
-      setSearchHeading("Популярное");
-      setSearchCount("Загрузка…");
-      showCatalogSpinner();
-      updateTrendingMoreUI();
-    }
+    setSearchHeading("Популярное");
+    setSearchCount("Загрузка…");
+    showCatalogSpinner();
+    updateTrendingMoreUI();
 
     try {
       const payload = await fetchJson(
-        `/api/trending?offset=0&limit=${TRENDING_LIMIT}`,
+        trendingUrl(0),
         {
           headers: { Accept: "application/json" },
           signal: controller.signal,
-          timeoutMs: API_TIMEOUT_MS,
-          retries: 2,
+          timeoutMs: cachedTrending ? 8000 : API_TIMEOUT_MS,
+          retries: cachedTrending ? 0 : 2,
         }
       );
 
@@ -1495,31 +1572,11 @@
       }
 
       const page = parseTrendingPayload(payload, 0);
-      const tracks = page.tracks;
-
-      if (tracks.length) {
-        if (background && popularTracks.length > TRENDING_LIMIT) {
-          popularTotal = Math.max(popularTotal, page.total);
-          popularHasMore = page.hasMore || popularHasMore;
-          updateTrendingMoreUI();
-          return;
-        }
-        popularTracks = tracks;
-        popularLoaded = true;
-        popularOffset = page.nextOffset;
-        popularTotal = page.total;
-        popularHasMore = page.hasMore;
-        writeCachedTrending(tracks);
-        if (!lastOnlineSearchQuery && activeTab === "search") {
-          renderTracks(tracks);
-          syncQueueFromCards({
-            preserveCurrent: Boolean(audio.src || pendingResume),
-            onlyIfCatalog: true,
-          });
-          setSearchCount(pluralizeTracks(tracks.length));
-          hideSearchEmpty();
-        }
-        updateTrendingMoreUI();
+      if (page.tracks.length) {
+        writeCachedTrending(page, payload.items || payload);
+        showTrendingPage(page);
+      } else if (cachedTrending) {
+        showTrendingPage(cachedTrending);
       } else if (!popularTracks.length) {
         popularHasMore = false;
         updateTrendingMoreUI();
@@ -1532,12 +1589,14 @@
         );
       }
     } catch (error) {
-      if (requestId !== searchRequestId || error?.name === "AbortError") {
+      if (requestId !== searchRequestId || controller.signal.aborted) {
         return;
       }
       console.error("Trending failed:", error);
 
-      if (!popularTracks.length) {
+      if (cachedTrending) {
+        showTrendingPage(cachedTrending);
+      } else if (!popularTracks.length) {
         setSearchCount("Ошибка загрузки");
         popularLoaded = false;
         popularHasMore = false;
@@ -1579,7 +1638,7 @@
     popularMorePromise = (async () => {
       try {
         const payload = await fetchJson(
-          `/api/trending?offset=${requestedOffset}&limit=${TRENDING_LIMIT}`,
+          trendingUrl(requestedOffset),
           {
             headers: { Accept: "application/json" },
             signal: controller.signal,
@@ -1598,7 +1657,6 @@
         );
 
         popularOffset = Math.max(requestedOffset + page.tracks.length, page.nextOffset);
-        popularTotal = Math.max(popularTotal, page.total);
         popularHasMore = page.hasMore && page.tracks.length > 0;
 
         if (additions.length) {
@@ -1784,19 +1842,19 @@
   let searchHistoryHideTimer = null;
 
   async function loadSearchHistory({ clearLoaded = false } = {}) {
-    if (searchHistoryLoaded && !clearLoaded) {
+    if (isGuest || (searchHistoryLoaded && !clearLoaded)) {
       return searchHistoryItems;
     }
 
     try {
       const payload = await fetchJson(
-        authenticatedUrl("/api/search-history?limit=10"),
+        authenticatedUrl(`/api/search-history?limit=${SEARCH_HISTORY_LIMIT}`),
         { timeoutMs: 10000, retries: 0 }
       );
       searchHistoryItems = (Array.isArray(payload) ? payload : [])
         .map((item) => String(item?.query ?? "").trim())
         .filter(Boolean)
-        .slice(0, 10);
+        .slice(0, SEARCH_HISTORY_LIMIT);
       searchHistoryLoaded = true;
     } catch (error) {
       console.error("Search history load failed:", error);
@@ -1805,7 +1863,7 @@
   }
 
   function rememberSearchQuery(query) {
-    const cleaned = String(query ?? "").trim();
+    const cleaned = String(query ?? "").trim().replace(/\s+/g, " ");
     if (!cleaned) {
       return;
     }
@@ -1815,7 +1873,7 @@
     searchHistoryItems = [
       cleaned,
       ...searchHistoryItems.filter((item) => item !== cleaned),
-    ].slice(0, 10);
+    ].slice(0, SEARCH_HISTORY_LIMIT);
     searchHistoryLoaded = true;
   }
 
@@ -1940,11 +1998,13 @@
 
   searchHistoryClear?.addEventListener("click", async () => {
     try {
-      await fetchJson(authenticatedUrl("/api/search-history"), {
-        method: "DELETE",
-        timeoutMs: 10000,
-        retries: 0,
-      });
+      if (!isGuest) {
+        await fetchJson(authenticatedUrl("/api/search-history"), {
+          method: "DELETE",
+          timeoutMs: 10000,
+          retries: 0,
+        });
+      }
       searchHistoryItems = [];
       searchHistoryLoaded = true;
       hideSearchHistory();
@@ -1965,13 +2025,13 @@
     { vibe: "sad", title: "Грустный", meta: "Melancholy" },
   ];
 
-  let waveMode = "mood";
+  let waveMode = "personal";
   let waveVibe = WAVE_MOODS[0]?.vibe || "calm";
   let activeWaveVibe = waveVibe;
   let waveRequestId = 0;
   let waveAbort = null;
   let queueSource = "catalog";
-  let waveSource = "mood";
+  let waveSource = waveMode;
   const waveMore = document.getElementById("wave-more");
   const waveMoreBtn = document.getElementById("wave-more-btn");
   const waveLoader = document.getElementById("wave-loader");
@@ -2236,6 +2296,11 @@
         }
         markUserPlaybackAction();
         setQueue(tracks, 0);
+      } else if (source === "personal") {
+        showWaveEmpty(
+          "Пока нет подходящих треков",
+          "Послушайте несколько треков или добавьте любимые песни в избранное и запустите волну снова."
+        );
       } else {
         showWaveEmpty(
           "Волна пуста",
@@ -2336,6 +2401,8 @@
             `/api/wave/mood?vibe=${encodeURIComponent(activeWaveVibe)}&limit=${WAVE_LIMIT}`
           );
     if (includeExclude) {
+      const waveId = waveTracks[0]?.wave_id;
+      if (waveSource === "personal" && waveId) url += `&wave_id=${waveId}`;
       const excludeIds = waveTracks.map((track) => track.track_id).filter(Boolean);
       if (excludeIds.length) {
         url += `&exclude=${encodeURIComponent(excludeIds.join(","))}`;
@@ -2465,6 +2532,7 @@
 
     return {
       track_id: card.dataset.trackId || "",
+      wave_id: card.dataset.waveId,
       title,
       artist,
       duration: parseDuration(duration),
@@ -2475,6 +2543,7 @@
   function normalizeTrack(track) {
     return {
       track_id: String(track?.track_id ?? track?.id ?? "").trim(),
+      wave_id: track?.wave_id,
       title: String(track?.title ?? "").trim() || "Без названия",
       artist: String(track?.artist ?? track?.uploader ?? "").trim(),
       duration: parseDuration(track?.duration),
@@ -2499,6 +2568,8 @@
 
   function storeFavorite(track) {
     const normalized = normalizeTrack(track);
+    // Future plays from the library are independent of this recommendation.
+    delete normalized.wave_id;
     if (!normalized.track_id) {
       return null;
     }
@@ -2619,9 +2690,7 @@
       headers,
     });
     if (!response.ok) {
-      const err = new Error(`HTTP ${response.status}`);
-      err.status = response.status;
-      throw err;
+      throw await responseError(response);
     }
     const blob = await response.blob();
     const filename = extractFilenameFromHeaders(response.headers, fallbackName);
@@ -2700,8 +2769,12 @@
       hapticNotification("success");
       showAppToast("Трек скачан");
     } catch (error) {
-      console.error("Single track download failed:", error);
       hapticNotification("error");
+      if (error?.trackRestricted) {
+        showTrackRestriction(normalized, error);
+        return;
+      }
+      console.error("Single track download failed:", error);
       showAppToast("Не удалось скачать трек. Попробуйте ещё раз.", { error: true });
     } finally {
       downloadingTrackIds.delete(normalized.track_id);
@@ -2937,14 +3010,15 @@
     return libraryFilter.trim().toLowerCase();
   }
 
-  function matchesLibraryFilter(track) {
-    const query = libraryFilterQuery();
-    if (!query) {
-      return true;
-    }
-    const title = String(track?.title || "").toLowerCase();
-    const artist = String(track?.artist || "").toLowerCase();
-    return title.includes(query) || artist.includes(query);
+  function filterLibraryTracks(tracks) {
+    const normalize = (text) => text.normalize("NFKC").toLowerCase().replace(/ё/g, "е");
+    const query = normalize(libraryFilterQuery());
+    if (!query) return tracks;
+    const terms = query.match(/[\p{L}\p{N}]+/gu) || [query];
+    return tracks.filter((track) => {
+      const text = normalize([track.artist, track.title].join(" "));
+      return terms.every((term) => text.includes(term));
+    });
   }
 
   function applyLibraryFilter() {
@@ -2954,7 +3028,7 @@
 
     if (openPlaylistId) {
       if (tracksLoadFailed || playlistTracksList.getAttribute("aria-busy") === "true") return;
-      const tracks = openPlaylistTracks.filter(matchesLibraryFilter);
+      const tracks = filterLibraryTracks(openPlaylistTracks);
       renderPlaylistTracksView(
         playlistTracksTitle?.textContent || "Плейлист",
         tracks
@@ -2981,9 +3055,7 @@
 
     const query = libraryFilterQuery();
     const all = [...PlayerState.favorites.values()];
-    const tracks = query
-      ? all.filter(matchesLibraryFilter)
-      : all;
+    const tracks = filterLibraryTracks(all);
     renderTrackList(libraryList, tracks);
     syncFavoritesToolbar();
 
@@ -3038,7 +3110,14 @@
     return `${count} плейлистов`;
   }
 
+  function canUseCollection() {
+    if (!isGuest) return true;
+    showAppToast("Откройте плеер в Telegram, чтобы пользоваться избранным и плейлистами.");
+    return false;
+  }
+
   function authenticatedUrl(path) {
+    if (isGuest) return path;
     const separator = path.includes("?") ? "&" : "?";
     return `${path}${separator}user_id=${encodeURIComponent(
       String(PlayerState.userId)
@@ -3053,6 +3132,7 @@
     });
 
     libraryCount.hidden = name !== "favorites";
+    importOpen.hidden = name !== "favorites";
     if (libraryViewFavorites) {
       libraryViewFavorites.hidden = name !== "favorites";
     }
@@ -3436,7 +3516,7 @@
       const tracks = await fetchPlaylistTracks(id);
       if (openPlaylistId === id) {
         openPlaylistTracks = tracks;
-        renderPlaylistTracksView(playlist.title || "Плейлист", tracks.filter(matchesLibraryFilter));
+        renderPlaylistTracksView(playlist.title || "Плейлист", filterLibraryTracks(tracks));
       }
     } catch (error) {
       console.error("Playlist tracks load failed:", error);
@@ -3612,6 +3692,7 @@
   }
 
   function openPlaylistMenu(track) {
+    if (!canUseCollection()) return;
     const normalized = normalizeTrack(track);
     if (!normalized.track_id || !playlistMenu) {
       return;
@@ -3721,7 +3802,7 @@
   });
 
   async function loadFavorites({ force = false, quiet = false } = {}) {
-    if (favoritesLoading && !force) {
+    if (isGuest || (favoritesLoading && !force)) {
       return;
     }
 
@@ -3821,6 +3902,7 @@
     return {
       user_id: PlayerState.userId,
       track_id: normalized.track_id,
+      wave_id: normalized.wave_id,
       title: normalized.title,
       artist: normalized.artist,
       duration: normalized.duration,
@@ -3829,6 +3911,7 @@
   }
 
   async function toggleFavorite(track, button) {
+    if (!canUseCollection()) return false;
     const normalized = normalizeTrack(track);
     const trackId = normalized.track_id;
     if (!trackId || pendingLikeRequests.has(trackId)) {
@@ -4114,7 +4197,7 @@
       delete miniPlayerStage.dataset.swipeDir;
       miniPlayerStage.classList.remove("is-armed");
     }
-    if (appToast.querySelector("button")) {
+    if (appToast.querySelector("button") && !appToast.classList.contains("is-error")) {
       appToast.hidden = true;
       appToast.replaceChildren();
     }
@@ -4125,6 +4208,7 @@
   }
 
   function hidePlayerDock() {
+    listening?.finish();
     // Undo must also work if the user browses a different list after dismissing.
     const { queue, currentIndex, isPlaying } = PlayerState;
     const source = queueSource;
@@ -4164,7 +4248,8 @@
     if (queue[currentIndex]) {
       showAppToast("Плеер закрыт", {
         durationMs: 6500,
-        undo() {
+        label: "Вернуть",
+        action() {
           if (PlayerState.currentIndex !== -1) return;
           queueSource = source;
           queueCatalogKind = kind;
@@ -4225,6 +4310,7 @@
       card.style.setProperty("--stagger-index", String(index));
     }
     card.dataset.trackId = track.track_id;
+    if (track.wave_id) card.dataset.waveId = track.wave_id;
     card.dataset.title = track.title;
     card.dataset.artist = track.artist;
     card.dataset.duration = String(track.duration || "");
@@ -4502,7 +4588,9 @@
   let activeStreamAbort = null;
   let activeStreamTrackId = "";
 
-  async function playTrack(index, { resumePosition = 0, retryAttempt = 0 } = {}) {
+  async function playTrack(index, {
+    resumePosition = 0, retryAttempt = 0, manual = false, fromSearch = false,
+  } = {}) {
     const track = PlayerState.queue[index];
     if (!track?.track_id) {
       return;
@@ -4520,7 +4608,9 @@
       return;
     }
 
+    listening?.finish(manual && loadedTrackId !== track.track_id);
     if (retryAttempt === 0) {
+      selectedFromSearch = fromSearch;
       currentStreamRetries = 0;
     }
 
@@ -4610,6 +4700,13 @@
       }
     }
 
+    if (bgPrefetch.trackId === track.track_id && bgPrefetch.restriction) {
+      const restriction = bgPrefetch.restriction;
+      bgResetPrefetch();
+      handleAudioError(restriction);
+      return;
+    }
+
     const streamUrl = buildStreamUrl(track.track_id, retryAttempt);
     if (retryAttempt > 0 || needsWarmup) {
       const controller = new AbortController();
@@ -4622,7 +4719,7 @@
           cache: "no-store",
         });
         if (!response.ok) {
-          throw new Error("Stream HTTP " + response.status);
+          throw await responseError(response);
         }
         const blob = await response.blob();
         if (token !== playToken || PlayerState.currentIndex !== index) {
@@ -4659,6 +4756,8 @@
     if (PlayerState.currentIndex < 0) {
       return;
     }
+    listening?.finish();
+    selectedFromSearch = false;
     try {
       audio.currentTime = 0;
     } catch {
@@ -4742,7 +4841,15 @@
     return next;
   }
 
-  async function nextTrack({ fromEnded = false } = {}) {
+  function stopAtQueueEnd() {
+    audio.pause();
+    bgStopKeepAlive();
+    PlayerState.isPlaying = false;
+    renderPlayState();
+    setMediaPlaybackState("paused");
+  }
+
+  async function nextTrack({ fromEnded = false, fromError = false } = {}) {
     const length = PlayerState.queue.length;
     if (!length) {
       return;
@@ -4767,12 +4874,7 @@
       (length <= 1 ||
         (!PlayerState.isShuffle && PlayerState.currentIndex >= length - 1))
     ) {
-      audio.pause();
-      bgStopKeepAlive();
-      PlayerState.isPlaying = false;
-      renderPlayState();
-      setMediaPlaybackState("paused");
-      return;
+      return stopAtQueueEnd();
     }
 
     // Индекс, выбранный заранее: совпадает с предзагруженным треком
@@ -4781,12 +4883,7 @@
 
     if (next < 0) {
       if (fromEnded && PlayerState.repeatMode === "none" && !canExtendQueue) {
-        audio.pause();
-        bgStopKeepAlive();
-        PlayerState.isPlaying = false;
-        renderPlayState();
-        setMediaPlaybackState("paused");
-        return;
+        return stopAtQueueEnd();
       }
       next = 0;
     }
@@ -4799,6 +4896,11 @@
           return;
         }
         const grownLength = PlayerState.queue.length;
+        // Never train the profile by looping an exhausted personal wave.
+        if (grownLength <= length && waveSource === "personal" &&
+            fromEnded && PlayerState.repeatMode === "none") {
+          return stopAtQueueEnd();
+        }
         next = grownLength > length ? Math.min(next, grownLength - 1) : 0;
       } else if (isPlayingPopularCatalog()) {
         await loadMoreTrending();
@@ -4809,23 +4911,13 @@
         if (grownLength > length) {
           next = Math.min(next, grownLength - 1);
         } else if (fromEnded && PlayerState.repeatMode === "none") {
-          audio.pause();
-          bgStopKeepAlive();
-          PlayerState.isPlaying = false;
-          renderPlayState();
-          setMediaPlaybackState("paused");
-          return;
+          return stopAtQueueEnd();
         } else {
           next = 0;
         }
       } else {
         if (fromEnded && PlayerState.repeatMode === "none") {
-          audio.pause();
-          bgStopKeepAlive();
-          PlayerState.isPlaying = false;
-          renderPlayState();
-          setMediaPlaybackState("paused");
-          return;
+          return stopAtQueueEnd();
         }
         next = 0;
       }
@@ -4837,7 +4929,7 @@
       return;
     }
 
-    playTrack(next);
+    playTrack(next, { manual: !fromEnded && !fromError });
   }
 
   function prevTrack() {
@@ -4860,7 +4952,7 @@
         PlayerState.repeatMode === "all" ? length - 1 : 0;
     }
 
-    playTrack(index);
+    playTrack(index, { manual: true });
   }
 
   function handleEnded() {
@@ -4872,6 +4964,7 @@
       return;
     }
 
+    listening?.finish();
     if (PlayerState.repeatMode === "one") {
       replayCurrent();
       return;
@@ -4887,12 +4980,15 @@
       return;
     }
     failedPlayToken = token;
-    console.error("Playback failed:", audio.error?.message || error?.message, audio.error?.code);
+    listening?.finish();
+    if (!error?.trackRestricted) {
+      console.error("Playback failed:", audio.error?.message || error?.message, audio.error?.code);
+    }
     bgStopKeepAlive();
 
     const index = PlayerState.currentIndex;
     const track = PlayerState.queue[index];
-    if (track?.track_id && currentStreamRetries < MAX_STREAM_RETRIES) {
+    if (!error?.trackRestricted && track?.track_id && currentStreamRetries < MAX_STREAM_RETRIES) {
       currentStreamRetries += 1;
       setPlayerStatus("Загрузка…");
       window.setTimeout(() => {
@@ -4911,7 +5007,8 @@
     PlayerState.isPlaying = false;
     renderPlayState();
     setMediaPlaybackState("none");
-    setPlayerStatus("Ошибка загрузки трека");
+    setPlayerStatus(error?.trackRestricted ? "Трек недоступен" : "Ошибка загрузки трека");
+    if (error?.trackRestricted) showTrackRestriction(track, error);
 
     consecutiveTrackErrors += 1;
     if (
@@ -4925,7 +5022,7 @@
           PlayerState.currentIndex === index &&
           PlayerState.queue[index]?.track_id === track?.track_id
         ) {
-          void nextTrack();
+          void nextTrack({ fromError: true });
         }
       }, 1200);
     }
@@ -4991,7 +5088,10 @@
     haptic();
     markUserPlaybackAction();
     consecutiveTrackErrors = 0;
-    playTrack(index);
+    playTrack(index, {
+      manual: true,
+      fromSearch: container === trackList && Boolean(lastOnlineSearchQuery),
+    });
   }
 
   /* ---------- Background playback: предзагрузка следующего трека ---------- */
@@ -5020,6 +5120,7 @@
     promise: null,
     abort: null,
     failedAt: 0,
+    restriction: null,
   };
 
   let bgCurrentBlobUrl = null;
@@ -5044,6 +5145,7 @@
     bgPrefetch.promise = null;
     bgPrefetch.abort = null;
     bgPrefetch.failedAt = 0;
+    bgPrefetch.restriction = null;
   }
 
   function bgPrefetchValid() {
@@ -5122,7 +5224,7 @@
         headers: { Accept: "*/*" },
       });
       if (!response.ok) {
-        throw new Error(`Prefetch HTTP ${response.status}`);
+        throw await responseError(response);
       }
       let blob = await response.blob();
       if (controller.signal.aborted || bgPrefetch.abort !== controller) {
@@ -5158,7 +5260,9 @@
         }
         bgPrefetch.promise = null;
         bgPrefetch.failedAt = Date.now();
-        if (error?.name !== "AbortError") {
+        if (error?.trackRestricted) {
+          bgPrefetch.restriction = error;
+        } else if (error?.name !== "AbortError") {
           console.warn("Next-track prefetch failed:", error);
         }
       }
@@ -5183,7 +5287,7 @@
       if (bgPrefetch.blobUrl || bgPrefetch.promise) {
         return;
       }
-      if (Date.now() - bgPrefetch.failedAt < BG_PREFETCH_RETRY_MS) {
+      if (bgPrefetch.restriction || Date.now() - bgPrefetch.failedAt < BG_PREFETCH_RETRY_MS) {
         return;
       }
       bgResetPrefetch();
@@ -5604,6 +5708,10 @@
   audio.addEventListener("playing", () => {
     if (!loadedTrackId) {
       return;
+    }
+    const track = PlayerState.queue[PlayerState.currentIndex];
+    if (track?.track_id === loadedTrackId) {
+      listening?.playing(track, selectedFromSearch);
     }
     setBuffering(false);
     consecutiveTrackErrors = 0;
@@ -6053,7 +6161,7 @@
   collapsePlayer?.addEventListener("click", closePlayer);
 
   document.addEventListener("keydown", (event) => {
-    if (event.key !== "Escape") {
+    if (event.key !== "Escape" || importDialog.open) {
       return;
     }
     if (!actionMenu.hidden) {
@@ -6429,13 +6537,37 @@
     fullPlayer.inert = true;
   }
 
+  setupMusicImport({
+    dialog: importDialog,
+    openButton: importOpen,
+    waitMs,
+    onVisibility: syncBackButton,
+    favorites: () => PlayerState.favorites,
+    request: (path, body, signal) => fetchJson("/api/favorites/import" + path, {
+      method: "POST",
+      headers: apiHeaders({ "Content-Type": "application/json" }),
+      body: JSON.stringify({ user_id: PlayerState.userId, ...body }),
+      retries: 0,
+      timeoutMs: 55000,
+      signal,
+    }),
+    onSaved: () => {
+      favoritesRevision++;
+      libraryFilter = "";
+      searchInput.value = "";
+      syncClearButton();
+      void loadFavorites({ force: true });
+    },
+    notify: showAppToast,
+  });
+
   initTelegram();
   initIcons();
   setupMarquee();
   updateTabIndicators();
   setupMediaSession();
 
-  setWaveMode("mood");
+  setWaveMode(waveMode);
   renderWaveChips();
 
   restoreSavedPlayerState();
@@ -6446,31 +6578,8 @@
 
   updateTimeline();
 
-  const cachedTrending = readCachedTrending();
-  if (cachedTrending) {
-    popularTracks = cachedTrending.tracks;
-    popularLoaded = true;
-    popularOffset = cachedTrending.tracks.length;
-    popularTotal = cachedTrending.total;
-    popularHasMore = cachedTrending.hasMore;
-    setSearchHeading("Популярное");
-    renderTracks(popularTracks);
-    syncQueueFromCards({
-      preserveCurrent: Boolean(audio.src || pendingResume),
-      onlyIfCatalog: true,
-    });
-    setSearchCount(pluralizeTracks(popularTracks.length));
-    hideSearchEmpty();
-    updateTrendingMoreUI();
-    if (!cachedTrending.fresh) {
-      void loadTrending({ background: true });
-    }
-  } else {
-    setSearchHeading("Популярное");
-    setSearchCount("Загрузка…");
-    hideSearchEmpty();
-    loadTrending();
-  }
+  hideSearchEmpty();
+  loadTrending();
 
   window.TGMusicApp = {
     state: PlayerState,
