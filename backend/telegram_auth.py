@@ -94,7 +94,7 @@ def validate_init_data(init_data: str, bot_token: str) -> InitDataResult:
         data_check_string.encode("utf-8"),
         hashlib.sha256,
     ).hexdigest()
-    if not hmac.compare_digest(computed_hash, provided_hash):
+    if not provided_hash.isascii() or not hmac.compare_digest(computed_hash, provided_hash):
         return InitDataResult(user_id=None, reason="signature mismatch")
 
     auth_date = _auth_date_from_pairs(pairs)

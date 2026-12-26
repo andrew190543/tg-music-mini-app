@@ -63,6 +63,10 @@ def get_bot_token() -> str:
     return _reread_env_value("BOT_TOKEN").strip().strip("\"'")
 
 
+def get_host() -> str:
+    return _reread_env_value("HOST", "0.0.0.0").strip() or "0.0.0.0"
+
+
 def get_auth_mode() -> str:
     """Return ``AUTH_MODE`` as ``auto`` (default) or ``off``."""
     raw = _reread_env_value("AUTH_MODE").strip().lower()
@@ -189,7 +193,7 @@ def load_settings() -> Settings:
         db_path = BASE_DIR / db_path
 
     log_level = _reread_env_value("LOG_LEVEL", "INFO").strip().upper() or "INFO"
-    host = _reread_env_value("HOST", "0.0.0.0").strip() or "0.0.0.0"
+    host = get_host()
 
     return Settings(
         bot_token=bot_token,

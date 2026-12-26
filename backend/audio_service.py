@@ -7688,7 +7688,9 @@ def _mp3_export_command(
     ffmpeg_bin: str, source_path: Path, output_path: Path, title: str, artist: str
 ) -> list[str]:
     cmd = [
-        ffmpeg_bin, "-y", "-hide_banner", "-loglevel", "error",
+        ffmpeg_bin, "-nostdin", "-y", "-hide_banner", "-loglevel", "error",
+        # Exports read a file already in our cache. Network access belongs to the downloader.
+        "-protocol_whitelist", "file",
         "-i", str(source_path), "-vn",
         "-codec:a", "libmp3lame", "-b:a", "192k", "-id3v2_version", "3",
     ]

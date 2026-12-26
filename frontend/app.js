@@ -51,6 +51,9 @@
       ? body?.detail || "YouTube ограничил доступ к треку"
       : `HTTP ${response.status}`);
     error.status = response.status;
+    const retrySeconds = Number(response.headers.get("Retry-After"));
+    error.retryAfterMs = Number.isFinite(retrySeconds) && retrySeconds > 0
+      ? retrySeconds * 1000 : 0;
     error.trackRestricted = restricted;
     return error;
   }
@@ -105,13 +108,7 @@
         });
 
         if (!response.ok) {
-          const err = await responseError(response);
-          if (attempt < retries && isTransientStatus(response.status)) {
-            lastError = err;
-            await waitMs(450 * (attempt + 1), signal);
-            continue;
-          }
-          throw err;
+          throw await responseError(response);
         }
 
         return await response.json();
@@ -125,10 +122,11 @@
           (error?.name === "AbortError" ||
             error instanceof TypeError ||
             isTransientStatus(error?.status));
-        if (!canRetry) {
+        // Long cooldowns belong to the caller (e.g. the cancellable import queue).
+        if (!canRetry || error.retryAfterMs > 3000) {
           throw error;
         }
-        await waitMs(450 * (attempt + 1), signal);
+        await waitMs(error.retryAfterMs || 450 * (attempt + 1), signal);
       } finally {
         window.clearTimeout(timeoutId);
         signal?.removeEventListener("abort", onOuterAbort);

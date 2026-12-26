@@ -255,6 +255,7 @@ def create_runtime_app(settings: Settings | None = None) -> FastAPI:
     return create_app(
         db_path=resolved.db_path,
         lifespan=build_lifespan(resolved),
+        bind_host=resolved.host,
     )
 
 
@@ -286,6 +287,7 @@ def main() -> None:
         port=settings.port,
         log_level=settings.log_level.lower(),
         proxy_headers=True,
+        server_header=False,
         forwarded_allow_ips=os.getenv("FORWARDED_ALLOW_IPS", "127.0.0.1"),
         timeout_keep_alive=75,
         timeout_graceful_shutdown=15,

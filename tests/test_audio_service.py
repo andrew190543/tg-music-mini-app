@@ -2103,6 +2103,10 @@ async def test_prepare_downloadable_audio_cleans_temp_file_on_failure_and_missin
             pass
 
     async def fake_exec(*cmd, **kwargs):
+        assert "-nostdin" in cmd
+        whitelist = cmd.index("-protocol_whitelist")
+        assert cmd[whitelist + 1] == "file"
+        assert whitelist < cmd.index("-i")
         assert "-vn" in cmd
         assert "libmp3lame" in cmd
         assert "title=Track" in cmd

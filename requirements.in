@@ -1,0 +1,13 @@
+aiogram[proxy]>=3.15,<4
+aiohttp>=3.12,<4
+fastapi>=0.115,<1
+uvicorn[standard]>=0.32,<1
+yt-dlp>=2025.1,<2027
+ytmusicapi>=1.9,<2
+aiosqlite>=0.20,<1
+python-dotenv>=1.0,<2
+httpx[socks]>=0.28,<1
+requests>=2.32,<3
+socksio>=1.0.0,<2
+PySocks>=1.7.1,<2
+pydantic>=2.9,<3

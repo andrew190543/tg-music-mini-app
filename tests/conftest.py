@@ -1,11 +1,7 @@
 """Shared pytest fixtures.
 
-The repository ships with an optional local ``.env`` (gitignored) that can
-contain a real ``BOT_TOKEN``. With a token configured, the favorites
-endpoints switch to strict initData validation and every API test that posts
-plain ``user_id`` payloads would fail with 401. The autouse fixture below
-forces the unauthenticated fallback for all tests unless a test explicitly
-re-enables the token (auth tests patch it themselves).
+Isolate the API from the developer's .env. Tests using plain user IDs opt
+into local development mode by default. Auth tests override these settings.
 """
 
 from __future__ import annotations
@@ -19,3 +15,6 @@ from backend import api as api_module
 def force_fallback_auth(monkeypatch):
     """Make the API run in fallback mode (no bot token) for every test."""
     monkeypatch.setattr(api_module, "get_bot_token", lambda: "")
+    monkeypatch.setattr(api_module, "get_auth_mode", lambda: "off")
+    monkeypatch.setattr(api_module, "get_host", lambda: "127.0.0.1")
+    monkeypatch.setattr(api_module, "get_webapp_url", lambda: "")

@@ -4,8 +4,10 @@ services:
       context: .
     restart: unless-stopped
     init: true
+    cpus: "${TG_MUSIC_CPUS:-2.0}"
+    mem_limit: "${TG_MUSIC_MEMORY:-3g}"
     ports:
-      - "${HOST_PORT:-8080}:8080"
+      - "${HOST_PORT:-127.0.0.1:8080}:8080"
     env_file:
       - .env
     environment:

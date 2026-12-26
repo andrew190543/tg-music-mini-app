@@ -22,6 +22,11 @@ from backend.audio_service import AudioServiceError
 AUTH_BOT_TOKEN = "7000000000:AAExampleTokenForTests"
 
 
+def _enable_telegram_auth(monkeypatch):
+    monkeypatch.setattr(api_module, "get_bot_token", lambda: AUTH_BOT_TOKEN)
+    monkeypatch.setattr(api_module, "get_auth_mode", lambda: "auto")
+
+
 @pytest.fixture(autouse=True)
 def isolate_chart_warmup(monkeypatch):
     """Keep startup chart workers out of other tests' mocked YT Music calls."""
@@ -105,7 +110,20 @@ def test_health_frontend_cors_and_root_redirect(tmp_path):
         cors = client.get(
             "/api/health", headers={"Origin": "https://example.com"}
         )
-        assert cors.headers["access-control-allow-origin"] == "*"
+        assert "access-control-allow-origin" not in cors.headers
+        preflight = client.options(
+            "/api/favorites",
+            headers={
+                "Origin": "https://example.com",
+                "Access-Control-Request-Method": "POST",
+                "Access-Control-Request-Headers": "authorization,content-type",
+            },
+        )
+        assert "access-control-allow-origin" not in preflight.headers
+        same_origin = client.get(
+            "/api/health", headers={"Origin": str(client.base_url).rstrip("/")}
+        )
+        assert same_origin.status_code == 200
 
     assert database_path.is_file()
 
@@ -167,9 +185,40 @@ def test_trending_endpoint_propagates_service_results(tmp_path, monkeypatch):
         assert response.json() == []
 
 
+@pytest.mark.parametrize("mode,host,url", [
+    ("auto", "127.0.0.1", ""),
+    ("off", "0.0.0.0", ""),
+    ("off", "127.0.0.1", "https://music.example.org"),
+])
+def test_missing_token_preserves_guest_search_only(tmp_path, monkeypatch, mode, host, url):
+    monkeypatch.setattr(api_module, "get_auth_mode", lambda: mode)
+    monkeypatch.setattr(api_module, "get_host", lambda: host)
+    monkeypatch.setattr(api_module, "get_webapp_url", lambda: url)
+
+    async def fake_search(query, limit):
+        return [{"track_id": "abc", "title": query}]
+
+    monkeypatch.setattr(api_module, "search_tracks", fake_search)
+    headers = {"Authorization": f"tma {_signed_init_data(42)}"}
+    with TestClient(create_app(db_path=tmp_path / "test.db")) as client:
+        monkeypatch.setattr(api_module, "get_bot_token", lambda: AUTH_BOT_TOKEN)
+        assert client.get("/api/favorites", headers=headers).status_code == 200
+        monkeypatch.setattr(api_module, "get_bot_token", lambda: "")
+        # A partial config reload must not turn a public process into a local one.
+        monkeypatch.setattr(api_module, "get_host", lambda: "127.0.0.1")
+        monkeypatch.setattr(api_module, "get_webapp_url", lambda: "")
+        assert 'name="telegram-auth-required"' in client.get("/app/").text
+        assert client.get("/api/favorites?user_id=42").status_code == 503
+        song = {"user_id": 42, "track_id": "abc123", "title": "Song"}
+        assert client.post("/api/favorites", json=song).status_code == 503
+        assert client.get("/api/search?q=Song&user_id=42").json()[0]["title"] == "Song"
+        monkeypatch.setattr(api_module, "get_bot_token", lambda: AUTH_BOT_TOKEN)
+        assert client.get("/api/search-history", headers=headers).json() == []
+        assert client.get("/api/favorites", headers=headers).json() == []
+
+
 def test_public_entrypoint_does_not_expose_files_or_fallback_favorites(tmp_path, monkeypatch):
-    monkeypatch.setattr(api_module, "get_bot_token", lambda: AUTH_BOT_TOKEN)
-    monkeypatch.setattr(api_module, "get_auth_mode", lambda: "auto")
+    _enable_telegram_auth(monkeypatch)
     with TestClient(create_app(db_path=tmp_path / "test.db")) as client:
         for path in ("/.env", "/.git/config", "/app/.env", "/config.json"):
             assert client.get(path).status_code == 404
@@ -263,8 +312,7 @@ def test_import_matches_takeout_by_video_id_and_leaves_remixes_unchecked(tmp_pat
 
 
 def test_import_requires_signed_user_and_never_overwrites_existing_favorites(tmp_path, monkeypatch):
-    monkeypatch.setattr(api_module, "get_bot_token", lambda: AUTH_BOT_TOKEN)
-    monkeypatch.setattr(api_module, "get_auth_mode", lambda: "auto")
+    _enable_telegram_auth(monkeypatch)
     headers = {"Authorization": f"tma {_signed_init_data(12)}"}
     other = {"Authorization": f"tma {_signed_init_data(42)}"}
     tracks = [{"track_id": f"abcdefghij{i}", "title": f"Song {i}"} for i in range(3)]
@@ -579,7 +627,7 @@ def test_favorites_validation_and_custom_url(tmp_path):
 def test_favorites_require_signed_init_data_when_token_configured(tmp_path, monkeypatch):
     """With BOT_TOKEN set, the explicit user_id must never be trusted."""
     app = create_app(db_path=tmp_path / "api.db")
-    monkeypatch.setattr(api_module, "get_bot_token", lambda: AUTH_BOT_TOKEN)
+    _enable_telegram_auth(monkeypatch)
 
     with TestClient(app) as client:
         # A request without initData is rejected even with a valid user_id.
@@ -950,7 +998,7 @@ def test_playlists_validation_and_404s(tmp_path):
 def test_playlists_and_history_strict_init_data_mode(tmp_path, monkeypatch):
     """With BOT_TOKEN configured, playlists/history follow initData only."""
     app = create_app(db_path=tmp_path / "api.db")
-    monkeypatch.setattr(api_module, "get_bot_token", lambda: AUTH_BOT_TOKEN)
+    _enable_telegram_auth(monkeypatch)
 
     auth = {"Authorization": f"tma {_signed_init_data(42)}"}
     other = {"Authorization": f"tma {_signed_init_data(99)}"}
@@ -1117,8 +1165,7 @@ def test_listening_progress_is_verified_bounded_and_counted_once(tmp_path, monke
         return []
 
     monkeypatch.setattr(api_module, "get_wave_personalized", personal)
-    monkeypatch.setattr(api_module, "get_bot_token", lambda: AUTH_BOT_TOKEN)
-    monkeypatch.setattr(api_module, "get_auth_mode", lambda: "auto")
+    _enable_telegram_auth(monkeypatch)
     headers = {"Authorization": f"tma {_signed_init_data(7)}"}
     play = {
         "user_id": 88, "track_id": "real-track", "title": "Late",
@@ -1388,8 +1435,7 @@ def test_wave_personalized_strict_mode_skips_unsigned(tmp_path, monkeypatch):
     async def fake_trending(limit: int):
         return [{"track_id": "unrelated-chart"}]
 
-    monkeypatch.setattr(api_module, "get_bot_token", lambda: AUTH_BOT_TOKEN)
-    monkeypatch.setattr(api_module, "get_auth_mode", lambda: "auto")
+    _enable_telegram_auth(monkeypatch)
     monkeypatch.setattr(api_module, "get_trending_tracks", fake_trending)
     monkeypatch.setattr(api_module, "get_wave_personalized", fake_personalized)
 
@@ -1921,17 +1967,29 @@ def test_rate_limiter_returns_429_when_limit_exceeded(tmp_path, monkeypatch):
         return []
 
     monkeypatch.setattr(api_module, "search_tracks", fake_search)
-    api_module._search_limiter._hits.clear()
-    try:
-        with TestClient(app) as client:
-            headers = {"x-test-rate-limit": "1"}
-            for _ in range(api_module._search_limiter.max_requests):
-                r = client.get("/api/search", params={"q": "test"}, headers=headers)
-                assert r.status_code == 200
-            blocked = client.get("/api/search", params={"q": "test"}, headers=headers)
-            assert blocked.status_code == 429
-    finally:
-        api_module._search_limiter._hits.clear()
+    with TestClient(app, client=("127.0.0.1", 1234)) as client:
+        for _ in range(30):
+            assert client.get("/api/search?q=test").status_code == 200
+        blocked = client.get("/api/search?q=test&user_id=123")
+        assert blocked.status_code == 429
+        assert 1 <= int(blocked.headers["retry-after"]) <= 60
+        assert blocked.headers["x-content-type-options"] == "nosniff"
+        assert client.get("/api/health").status_code == 200
+
+
+def test_authenticated_limits_are_separate_behind_the_same_proxy(tmp_path, monkeypatch):
+    _enable_telegram_auth(monkeypatch)
+    monkeypatch.setenv("API_REQUESTS_PER_MINUTE", "1")
+    app = create_app(db_path=tmp_path / "test.db")
+    with TestClient(app) as client:
+        for user in (10, 11):
+            headers = {"Authorization": f"tma {_signed_init_data(user)}"}
+            assert client.get("/api/favorites", headers=headers).status_code == 200
+            assert client.get("/api/favorites", headers=headers).status_code == 429
+        assert client.get("/api/health").status_code == 200
+        for headers in ({"X-Forwarded-For": "192.0.2.1"}, {"Authorization": "tma hash=%C3%A9"}):
+            assert client.get("/api/health", headers=headers).status_code == 429
+        assert client.get("/health").status_code == 200
 
 
 def test_stream_endpoint_returns_503_when_shutting_down(tmp_path, monkeypatch):
@@ -2216,7 +2274,7 @@ def test_single_track_telegram_download_requires_auth_and_sends_audio(tmp_path, 
         return audio_file
 
     monkeypatch.setattr(api_module, "get_cached_audio_file", fake_cached)
-    monkeypatch.setattr(api_module, "get_bot_token", lambda: AUTH_BOT_TOKEN)
+    _enable_telegram_auth(monkeypatch)
     auth = {"Authorization": f"tma {_signed_init_data(555)}"}
 
     with TestClient(app) as client:
@@ -2266,7 +2324,7 @@ def test_single_track_telegram_download_requires_auth_and_sends_audio(tmp_path, 
 
 def test_favorites_zip_download_packages_available_tracks(tmp_path, monkeypatch):
     app = create_app(db_path=tmp_path / "api.db")
-    monkeypatch.setattr(api_module, "get_bot_token", lambda: AUTH_BOT_TOKEN)
+    _enable_telegram_auth(monkeypatch)
     auth = {"Authorization": f"tma {_signed_init_data(42)}"}
 
     file1 = tmp_path / "one.m4a"
@@ -2311,7 +2369,7 @@ def test_favorites_zip_download_packages_available_tracks(tmp_path, monkeypatch)
 def test_favorites_bulk_telegram_download_progress_retry_and_lock(tmp_path, monkeypatch):
     app = create_app(db_path=tmp_path / "api.db")
     monkeypatch.setattr(api_module, "BULK_TELEGRAM_SEND_DELAY_SECONDS", 0.0)
-    monkeypatch.setattr(api_module, "get_bot_token", lambda: AUTH_BOT_TOKEN)
+    _enable_telegram_auth(monkeypatch)
     auth = {"Authorization": f"tma {_signed_init_data(888)}"}
 
     file_ok = tmp_path / "ok.m4a"
@@ -2452,7 +2510,7 @@ def test_download_endpoints_convert_webm_and_opus_to_mp3_and_cleanup(
     import backend.audio_service as audio_service
 
     app = create_app(db_path=tmp_path / "api.db")
-    monkeypatch.setattr(api_module, "get_bot_token", lambda: AUTH_BOT_TOKEN)
+    _enable_telegram_auth(monkeypatch)
     auth = {"Authorization": f"tma {_signed_init_data(777)}"}
 
     webm_file = tmp_path / "cached_song.webm"

@@ -3,14 +3,12 @@
 from __future__ import annotations
 
 import asyncio
-from collections import deque
 import contextlib
 import inspect
 import logging
 import re
 import secrets
 import tempfile
-import time
 import uuid
 import zipfile
 from contextlib import AbstractAsyncContextManager, asynccontextmanager
@@ -21,12 +19,14 @@ from urllib.parse import quote, urlparse
 from aiogram.exceptions import TelegramForbiddenError, TelegramRetryAfter
 from aiogram.types import BufferedInputFile, FSInputFile
 from fastapi import FastAPI, HTTPException, Query, Request
-from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse, RedirectResponse, Response
 from pydantic import BaseModel, Field, StringConstraints
 from starlette.background import BackgroundTask
 
-from config import get_auth_mode, get_bot_token, load_settings, wave_comparison_enabled
+from config import (
+    get_auth_mode, get_bot_token, get_host, get_webapp_url, load_settings,
+    wave_comparison_enabled,
+)
 
 from . import favorite_import
 from .audio_service import (
@@ -48,9 +48,10 @@ from .audio_service import (
     search_tracks,
 )
 from .db import MAX_SEARCH_HISTORY, Database
-from .frontend import FRONTEND_DIR, FrontendFiles
+from .frontend import FRONTEND_DIR, FrontendFiles, SecurityHeaders
 from .listening import build_taste_profile
-from .telegram_auth import validate_init_data
+from .request_limits import ApiGuard, RequestLimits
+from .telegram_auth import InitDataResult, validate_init_data
 
 APP_VERSION = "0.1.0"
 logger = logging.getLogger(__name__)
@@ -136,95 +137,60 @@ def _init_data_from_request(request: Request) -> str:
     return ""
 
 
-def _telegram_auth_token() -> str:
-    token = get_bot_token()
-    return token if token and get_auth_mode() != "off" else ""
+def _local_auth_enabled(app: FastAPI) -> bool:
+    """Only allow client-supplied IDs in explicitly local development."""
+    return (
+        app.state.local_auth_allowed
+        and get_auth_mode() == "off"
+        and not get_webapp_url()
+    )
+
+
+def _telegram_identity(request: Request) -> InitDataResult | None:
+    """Share one signature verification between admission and the endpoint."""
+    if not hasattr(request.state, "telegram_identity"):
+        token = get_bot_token()
+        request.state.telegram_identity = (
+            validate_init_data(_init_data_from_request(request), token) if token else None
+        )
+    return request.state.telegram_identity
+
+
+def _rate_key(request: Request) -> str:
+    if _init_data_from_request(request):
+        result = _telegram_identity(request)
+        if result is not None and result.ok:
+            return f"telegram:{result.user_id}"
+    # Uvicorn resolves forwarded addresses only for configured proxy peers.
+    return "ip:" + (request.client.host if request.client else "unknown")
 
 
 def _resolve_user_id(request: Request, fallback_user_id: int | None) -> int:
-    """Resolve the Telegram user id shared by the favorites endpoints."""
-    bot_token = _telegram_auth_token()
-    if bot_token:
-        init_data = _init_data_from_request(request)
-        if not init_data:
-            raise HTTPException(
-                status_code=401,
-                detail="Missing Telegram initData (Authorization: tma ...)",
-            )
-        result = validate_init_data(init_data, bot_token)
-        if not result.ok:
-            logger.warning("Rejected Telegram initData: %s", result.reason)
-            raise HTTPException(
-                status_code=401,
-                detail=f"Invalid Telegram initData: {result.reason}",
-            )
-        return result.user_id
-
-    if fallback_user_id is None:
-        raise HTTPException(status_code=422, detail="user_id is required")
-    return fallback_user_id
+    if _local_auth_enabled(request.app):
+        if fallback_user_id is None:
+            raise HTTPException(status_code=422, detail="user_id is required")
+        return fallback_user_id
+    result = _telegram_identity(request)
+    if result is None:
+        raise HTTPException(status_code=503, detail="Telegram authentication unavailable")
+    if result.user_id is None:
+        if not _init_data_from_request(request):
+            raise HTTPException(401, "Missing Telegram initData (Authorization: tma ...)")
+        logger.warning("Rejected Telegram initData: %s", result.reason)
+        raise HTTPException(401, f"Invalid Telegram initData: {result.reason}")
+    return result.user_id
 
 
 def _resolve_optional_user_id(
     request: Request, fallback_user_id: int | None
 ) -> int | None:
     """Resolve the user id without rejecting unverified requests."""
-    bot_token = _telegram_auth_token()
-    if bot_token:
-        init_data = _init_data_from_request(request)
-        if not init_data:
-            return None
-        result = validate_init_data(init_data, bot_token)
-        if not result.ok:
-            logger.warning("Optional auth skipped: %s", result.reason)
-            return None
-        return result.user_id
-    return fallback_user_id
-
-
-class _SlidingWindowLimiter:
-    """Lightweight per-IP sliding-window rate limiter without external deps."""
-
-    def __init__(self, max_requests: int, window_seconds: float = 60.0) -> None:
-        self.max_requests = max_requests
-        self.window_seconds = window_seconds
-        self._hits: dict[str, deque[float]] = {}
-
-    def check(self, request: Request) -> None:
-        client = request.client.host if request.client else "unknown"
-        if client in {"testclient", "127.0.0.1", "::1"} and request.headers.get(
-            "x-test-rate-limit"
-        ) != "1":
-            return
-        now = time.monotonic()
-        cutoff = now - self.window_seconds
-        if len(self._hits) > 512:
-            stale_clients = [
-                key
-                for key, times in self._hits.items()
-                if not times or times[-1] < cutoff
-            ]
-            for key in stale_clients:
-                self._hits.pop(key, None)
-
-        bucket = self._hits.setdefault(client, deque())
-        while bucket and bucket[0] < cutoff:
-            bucket.popleft()
-        if len(bucket) >= self.max_requests:
-            raise HTTPException(
-                status_code=429,
-                detail="Too many requests, please try again later",
-            )
-        bucket.append(now)
-
-
-_search_limiter = _SlidingWindowLimiter(max_requests=30, window_seconds=60.0)
-_import_limiter = _SlidingWindowLimiter(max_requests=60)
-_wave_limiter = _SlidingWindowLimiter(max_requests=20, window_seconds=60.0)
-_listening_limiter = _SlidingWindowLimiter(max_requests=120)
-_stream_limiter = _SlidingWindowLimiter(max_requests=60, window_seconds=60.0)
-_download_limiter = _SlidingWindowLimiter(max_requests=40, window_seconds=60.0)
-_bulk_download_limiter = _SlidingWindowLimiter(max_requests=6, window_seconds=60.0)
+    if _local_auth_enabled(request.app):
+        return fallback_user_id
+    if not _init_data_from_request(request):
+        return None
+    result = _telegram_identity(request)
+    return result.user_id if result else None
 
 _UNSAFE_FILENAME_CHARS_RE = re.compile(r'[<>:"/\\|?*\x00-\x1f\r\n]+')
 _EXT_BY_MEDIA_TYPE = {
@@ -704,6 +670,8 @@ def create_app(
     db_path: str | Path | None = None,
     frontend_dir: str | Path | None = None,
     lifespan: LifespanFactory | None = None,
+    *,
+    bind_host: str | None = None,
 ) -> FastAPI:
     """Build the FastAPI application with an isolated database connection."""
     resolved_db_path = (
@@ -745,26 +713,18 @@ def create_app(
         version=APP_VERSION,
         lifespan=lifespan or default_lifespan,
     )
+    # A config reload cannot change the interface of a running server.
+    host = get_host() if bind_host is None else bind_host
+    app.state.local_auth_allowed = (
+        host in {"127.0.0.1", "::1", "localhost"} and not get_webapp_url()
+    )
     app.state.bot = None
     app.state.bulk_download_jobs = {}
     app.state.bulk_download_tasks = {}
-
-    app.add_middleware(
-        CORSMiddleware,
-        allow_origins=["*"],
-        allow_credentials=False,
-        allow_methods=["*"],
-        allow_headers=["*"],
-        expose_headers=[
-            "Accept-Ranges",
-            "Content-Range",
-            "Content-Length",
-            "Content-Type",
-            "Content-Disposition",
-            "ETag",
-            "Last-Modified",
-        ],
-    )
+    limits = RequestLimits()
+    app.state.request_limits = limits
+    app.add_middleware(ApiGuard, limits=limits, identity=_rate_key)
+    app.add_middleware(SecurityHeaders)
 
     @app.get("/api/health", tags=["system"])
     async def health(request: Request):
@@ -795,7 +755,7 @@ def create_app(
         limit: Annotated[int, Query(ge=1, le=50)] = 15,
         user_id: Annotated[int | None, Query(gt=0)] = None,
     ) -> list[dict[str, Any]]:
-        _search_limiter.check(request)
+        limits.check(request, "search")
         cleaned_query = " ".join(q.split())
         if not cleaned_query:
             raise HTTPException(
@@ -822,12 +782,14 @@ def create_app(
 
     @app.get("/api/trending", tags=["music"])
     async def trending(
+        request: Request,
         limit: Annotated[int, Query(ge=1, le=50)] = 20,
         offset: Annotated[int | None, Query(ge=0)] = None,
         paginated: Annotated[bool, Query()] = False,
         rotation: Annotated[int | None, Query(ge=0, le=2**32 - 1)] = None,
         recent: Annotated[str | None, Query(max_length=2000)] = None,
     ) -> Any:
+        limits.check(request, "trending")
         if offset is None and not paginated and rotation is None:
             return await get_trending_tracks(limit=limit)
 
@@ -857,9 +819,11 @@ def create_app(
 
     @app.get("/api/thumb", tags=["music"])
     async def thumb(
+        request: Request,
         u: Annotated[str, Query(min_length=1, max_length=2000)],
     ) -> Response:
         """Proxy cover thumbnails through the backend (and Xray proxy)."""
+        limits.check(request, "thumb")
         target = u.strip()
         if not _is_allowed_thumb_url(target):
             raise HTTPException(
@@ -884,7 +848,7 @@ def create_app(
 
     @app.post("/api/listening", tags=["wave"], status_code=204)
     async def record_listening(payload: ListeningProgress, request: Request) -> None:
-        _listening_limiter.check(request)
+        limits.check(request, "listening")
         user_id = _resolve_user_id(request, payload.user_id)
         if payload.listened > payload.duration:
             raise HTTPException(status_code=422, detail="Invalid listening duration")
@@ -900,7 +864,7 @@ def create_app(
         user_id: Annotated[str | None, Query(max_length=32)] = None,
         exclude: Annotated[str | None, Query(max_length=4000)] = None,
     ) -> list[dict[str, Any]]:
-        _wave_limiter.check(request)
+        limits.check(request, "wave")
         exclude_ids = _parse_exclude_ids(exclude)
         exclude_set = set(exclude_ids)
 
@@ -929,7 +893,7 @@ def create_app(
         exclude: Annotated[str | None, Query(max_length=4000)] = None,
         wave_id: WaveId | None = None,
     ) -> list[dict[str, Any]]:
-        _wave_limiter.check(request)
+        limits.check(request, "wave")
         database: Database = request.app.state.db
         fallback_user_id = _soft_user_id(user_id)
         resolved_user_id = _resolve_optional_user_id(request, fallback_user_id)
@@ -971,7 +935,7 @@ def create_app(
         compat: Literal["mp3"] | None = None,
     ) -> Response:
         """Stream the original audio, or an MP3 for clients unable to decode it."""
-        _stream_limiter.check(request)
+        limits.check(request, "stream")
         return await _serve_audio_stream(
             track_id, request=request, force_mp3=compat == "mp3"
         )
@@ -979,7 +943,7 @@ def create_app(
     @app.get("/api/stream/{track_id:path}", tags=["music"])
     async def stream_path(request: Request, track_id: str) -> Response:
         """Backward-compatible path-based stream route."""
-        _stream_limiter.check(request)
+        limits.check(request, "stream")
         return await _serve_audio_stream(track_id, request=request)
 
     @app.get("/api/download", tags=["downloads"])
@@ -990,7 +954,7 @@ def create_app(
         artist: Annotated[str, Query(max_length=300)] = "",
     ) -> Response:
         """Download any track directly as an attachment without requiring favorites."""
-        _download_limiter.check(request)
+        limits.check(request, "download")
         return await _serve_audio_download(
             track_id, title=title, artist=artist, request=request
         )
@@ -1003,7 +967,7 @@ def create_app(
         artist: Annotated[str, Query(max_length=300)] = "",
     ) -> Response:
         """Path-based download route for a single track."""
-        _download_limiter.check(request)
+        limits.check(request, "download")
         return await _serve_audio_download(
             track_id, title=title, artist=artist, request=request
         )
@@ -1014,7 +978,7 @@ def create_app(
         request: Request,
     ) -> dict[str, Any]:
         """Send any track directly to the user's Telegram chat via the running bot."""
-        _download_limiter.check(request)
+        limits.check(request, "download")
         resolved_user_id = _resolve_user_id(request, payload.user_id)
         cleaned_track_id = payload.track_id.strip()
         if not cleaned_track_id:
@@ -1098,7 +1062,7 @@ def create_app(
         if lookups > 8:
             raise HTTPException(status_code=422, detail="At most 8 external lookups per batch")
         if lookups:
-            _import_limiter.check(request)
+            limits.check(request, "import")
         return await favorite_import.preview(payload.songs)
 
     @app.post("/api/favorites/import", tags=["favorites"])
@@ -1117,7 +1081,7 @@ def create_app(
         user_id: Annotated[int | None, Query(gt=0)] = None,
     ) -> Response:
         """Package user favorites into a ZIP file on disk and stream it cleanly."""
-        _bulk_download_limiter.check(request)
+        limits.check(request, "bulk")
         database: Database = request.app.state.db
         resolved_user_id = _resolve_user_id(request, user_id)
         favorites = await database.list_favorites(resolved_user_id)
@@ -1240,7 +1204,7 @@ def create_app(
             existing_job = jobs.get(resolved_user_id) or {}
             return {**existing_job, "already_running": True}
 
-        _bulk_download_limiter.check(request)
+        limits.check(request, "bulk")
         favorites = await database.list_favorites(resolved_user_id)
         if not favorites:
             raise HTTPException(status_code=400, detail="Избранное пусто")
@@ -1574,7 +1538,7 @@ def create_app(
 
     app.mount(
         "/app",
-        FrontendFiles(resolved_frontend, auth_required=lambda: bool(_telegram_auth_token())),
+        FrontendFiles(resolved_frontend, auth_required=lambda: not _local_auth_enabled(app)),
         name="frontend",
     )
 
