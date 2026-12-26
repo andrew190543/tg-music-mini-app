@@ -50,6 +50,8 @@ jobs:
         run: |
           set -euo pipefail
           docker save -o "$RUNNER_TEMP/player.tar" "$IMAGE:$GITHUB_SHA"
+          # Docker saves the archive as 0600. Trivy has no DAC_OVERRIDE capability.
+          chmod 0640 "$RUNNER_TEMP/player.tar"
           scanner=(docker run --rm --cap-drop=ALL --security-opt no-new-privileges:true
             --volume trivy-db:/root/.cache/trivy)
           "${scanner[@]}" "$TRIVY_IMAGE" image --disable-telemetry --no-progress --download-db-only
@@ -62,6 +64,7 @@ jobs:
             --mount "type=bind,src=$PWD/requirements-test.txt,dst=/locks/test/requirements.txt,readonly" \
             "$TRIVY_IMAGE" fs "${flags[@]}" /locks > "$RUNNER_TEMP/locks.json"
           "${scanner[@]}" --network none \
+            --group-add "$(stat -c '%g' "$RUNNER_TEMP/player.tar")" \
             --mount "type=bind,src=$RUNNER_TEMP/player.tar,dst=/player.tar,readonly" \
             "$TRIVY_IMAGE" image "${flags[@]}" --input /player.tar > "$RUNNER_TEMP/image.json"
 
